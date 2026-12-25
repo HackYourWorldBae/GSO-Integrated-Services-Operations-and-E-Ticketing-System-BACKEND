@@ -90,16 +90,13 @@ class ResendEmailService
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 6);
         curl_setopt($ch, CURLOPT_TIMEOUT, 10);
 
-        // SSL verification configuration
+        // SSL verification configuration — always verify TLS certificates
         $caCertPath = WRITEPATH . 'cacert.pem';
         if (file_exists($caCertPath)) {
             curl_setopt($ch, CURLOPT_CAINFO, $caCertPath);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        } else {
-            // Local dev fallback if no ca-bundle is present
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 0);
         }
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
 
         $responseBody = curl_exec($ch);
         $httpCode     = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -219,8 +216,8 @@ class ResendEmailService
         $safeOtp  = htmlspecialchars($otpCode, ENT_QUOTES, 'UTF-8');
 
         $subject = $isSetup
-            ? "Your 2FA Setup Verification Code: {$otpCode} — GSO E-Ticketing"
-            : "Your Two-Factor Authentication Code: {$otpCode} — GSO E-Ticketing";
+            ? 'Your 2FA Setup Verification Code — GSO E-Ticketing'
+            : 'Your Two-Factor Authentication Code — GSO E-Ticketing';
 
         $title    = $isSetup ? 'Two-Factor Authentication Setup' : 'Two-Factor Authentication';
         $subtitle = $isSetup ? 'Account Security Setup' : 'Account Security Verification';

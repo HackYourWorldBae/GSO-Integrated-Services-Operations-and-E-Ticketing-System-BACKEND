@@ -199,11 +199,15 @@ class CatalogMaterialModel extends Model
     ];
 
     /**
-     * Retrieve all materials by unit code with fallback.
+     * Retrieve materials by unit code with optional SQL category/search filters.
+     * Falls back to DEFAULT_CATALOG ONLY when unfiltered and the table is empty/inaccessible.
      */
-    public function getByUnit(string $unitCode = 'ALL', bool $onlyActive = true): array
+    public function getByUnit(string $unitCode = 'ALL', bool $onlyActive = true, ?string $category = null, ?string $search = null): array
     {
         $normalizedUnit = strtoupper(trim($unitCode));
+        $cat = trim((string) $category);
+        $term = trim((string) $search);
+        $isFiltered = ($cat !== '' || $term !== '');
 
         try {
             $builder = $this->builder();
@@ -213,13 +217,24 @@ class CatalogMaterialModel extends Model
             if ($normalizedUnit !== 'ALL' && in_array($normalizedUnit, ['FGMU', 'LEAU'], true)) {
                 $builder->where('unit_code', $normalizedUnit);
             }
+            if ($cat !== '') {
+                $builder->where('category', $cat);
+            }
+            if ($term !== '') {
+                $builder->groupStart()
+                    ->like('name', $term)
+                    ->orLike('category', $term)
+                ->groupEnd();
+            }
+
             $results = $builder->orderBy('unit_code', 'ASC')
                                ->orderBy('category', 'ASC')
                                ->orderBy('name', 'ASC')
                                ->get()
                                ->getResultArray();
 
-            if (!empty($results)) {
+            // Never fall back to DEFAULT_CATALOG when a legitimate SQL filter returns 0 rows.
+            if (!empty($results) || $isFiltered) {
                 return array_map(function ($item) {
                     $item['quantity_available'] = isset($item['quantity_available']) ? (int) $item['quantity_available'] : 50;
                     $item['quantity_total']     = isset($item['quantity_total']) ? (int) $item['quantity_total'] : max(50, $item['quantity_available']);
@@ -227,6 +242,9 @@ class CatalogMaterialModel extends Model
                 }, $results);
             }
         } catch (\Throwable $e) {
+            if ($isFiltered) {
+                return [];
+            }
             // DB fallback
         }
 
@@ -245,12 +263,29 @@ class CatalogMaterialModel extends Model
 
     /**
      * Seed baseline catalog materials if the table is empty.
+     * Memoized in CI4 cache so GET requests don't fire COUNT(*) every time.
      */
-    public function seedDefaultsIfEmpty(): int
+    public function seedDefaultsIfEmpty(bool $forceCheck = false): int
     {
+        $cacheKey = 'catalog_materials_seeded_ok';
+        if (!$forceCheck) {
+            try {
+                if (cache()->get($cacheKey)) {
+                    return 1;
+                }
+            } catch (\Throwable $e) {
+                // proceed to DB
+            }
+        }
+
         try {
             $count = $this->countAllResults();
             if ($count > 0) {
+                try {
+                    cache()->save($cacheKey, 1, 3600);
+                } catch (\Throwable $e) {
+                    // non-fatal
+                }
                 return $count;
             }
 
@@ -267,6 +302,11 @@ class CatalogMaterialModel extends Model
                     'is_active'          => 1,
                 ]);
                 $seeded++;
+            }
+            try {
+                cache()->save($cacheKey, 1, 3600);
+            } catch (\Throwable $e) {
+                // non-fatal
             }
             return $seeded;
         } catch (\Throwable $e) {

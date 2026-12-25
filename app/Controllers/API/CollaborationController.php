@@ -158,10 +158,32 @@ class CollaborationController extends BaseController
             return $this->notFoundResponse('Ticket');
         }
 
+        $currentUserId = $this->currentUserId();
+        $userRole      = $this->currentUserRole();
+        $isOwner       = (string) ($ticket['user_id'] ?? '') === (string) $currentUserId;
+        $isAssigned    = false;
+
+        $db = \Config\Database::connect();
+        if ($userRole === 'worker' && !empty($currentUserId)) {
+            $assignedRow = $db->table('ticket_assignments ta')
+                ->join('personnel p', 'p.id = ta.personnel_id', 'left')
+                ->where('ta.ticket_id', $ticketId)
+                ->groupStart()
+                    ->where('p.user_id', $currentUserId)
+                    ->orWhere('ta.personnel_id', $currentUserId)
+                ->groupEnd()
+                ->get(1)
+                ->getRowArray();
+            $isAssigned = !empty($assignedRow);
+        }
+
+        if (!$isOwner && !$isAssigned && $this->assertTicketAccess($ticket) !== null) {
+            return $this->forbiddenResponse('You do not have permission to view collaborations for this ticket.');
+        }
+
         $collaborations = $this->collabModel->getByTicket($ticketId);
 
         // Fetch all assignments for this ticket and map personnel with their home unit
-        $db = \Config\Database::connect();
         $assignments = $db->table('ticket_assignments ta')
             ->select('ta.*, p.name as worker_name, p.specialty as worker_specialty, p.unit_id as worker_unit_id, u.code as worker_unit_code, u.name as worker_unit_name')
             ->join('personnel p', 'p.id = ta.personnel_id', 'left')
@@ -292,6 +314,15 @@ class CollaborationController extends BaseController
             return $this->notFoundResponse('Personnel member');
         }
 
+        $personnelUnitId = (int) ($personnel['unit_id'] ?? 0);
+        if ($userRole === 'admin') {
+            if ($personnelUnitId !== $userUnitId) {
+                return $this->forbiddenResponse('You may only assign personnel belonging to your own unit.');
+            }
+        } elseif (!in_array($personnelUnitId, [(int) $collab['collaborating_unit_id'], (int) $collab['requesting_unit_id']], true)) {
+            return $this->forbiddenResponse('Selected personnel must belong to one of the participating units.');
+        }
+
         // Check if already assigned
         $existing = $this->assignmentModel->where('ticket_id', $collab['ticket_id'])
                                           ->where('personnel_id', $personnelId)
@@ -387,11 +418,14 @@ class CollaborationController extends BaseController
         $userRole   = $this->currentUserRole();
         $userUnitId = $this->currentUserUnitId();
 
-        if ($userRole === 'admin' && !$userUnitId) {
-            return $this->forbiddenResponse('Unit admin has no assigned unit.');
+        if ($userRole === 'admin') {
+            if (!$userUnitId) {
+                return $this->forbiddenResponse('Unit admin has no assigned unit.');
+            }
+            $unitId = $userUnitId;
+        } else {
+            $unitId = (int) ($this->request->getGet('unit_id') ?: ($userUnitId ?: 1));
         }
-
-        $unitId    = (int) ($this->request->getGet('unit_id') ?: ($userUnitId ?: 1));
         // Admins are scoped to their own unit; director/superadmin may query any unit.
         if ($userRole === 'admin' && $userUnitId && $unitId !== $userUnitId) {
             $unitId = $userUnitId;
@@ -406,74 +440,49 @@ class CollaborationController extends BaseController
             $stage = 'all';
         }
 
-        $rows = $this->collabModel->getCollabTickets($unitId, $direction, $stage);
+        // Cache-throttled bulk auto-start sync (max once / 5 min) so GET polls stay read-only
+        \App\Libraries\ScheduledTicketSyncService::runThrottledAutoStart(null, $this->currentUserId());
 
-        // Auto-start scheduled collab tickets whose implementation date has arrived,
-        // mirroring TicketQueueController::activeTickets so joint tickets start on
-        // time regardless of which unit polls first.
-        $ticketModel     = new \App\Models\TicketModel();
-        $assignmentModel = new \App\Models\TicketAssignmentModel();
-        $personnelModel  = new \App\Models\PersonnelModel();
-        $logModel        = new \App\Models\TicketLogModel();
-        $today = date('Y-m-d');
-        $autoStarted = [];
-        foreach ($rows as $row) {
-            $tid = $row['ticket_id'] ?? null;
-            if (!$tid || isset($autoStarted[$tid])) {
-                continue;
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 100)));
+        $offset  = ($page - 1) * $perPage;
+
+        $rows = $this->collabModel->getCollabTickets($unitId, $direction, $stage, $perPage, $offset);
+
+        // Bulk-load open assignments for all returned tickets in 1 query (eliminates 2N+1 N+1 queries)
+        $ticketIds = [];
+        foreach ($rows as $r) {
+            $tid = $r['ticket_id'] ?? $r['id'] ?? null;
+            if ($tid) {
+                $ticketIds[] = $tid;
             }
-            $autoStarted[$tid] = true;
-            if (($row['status'] ?? '') === 'processing' && (int)($row['current_step'] ?? 0) === 4) {
-                $assigns = $assignmentModel->getByTicket($tid);
-                $earliest = null;
-                foreach ($assigns as $a) {
-                    if (!empty($a['implementation_date'])) {
-                        $d = substr((string)$a['implementation_date'], 0, 10);
-                        if ($earliest === null || $d < $earliest) {
-                            $earliest = $d;
-                        }
-                    }
-                }
-                if ($earliest !== null && $earliest <= $today) {
-                    $now = date('Y-m-d H:i:s');
-                    $ticketModel->update($tid, [
-                        'status_label' => 'Job Started',
-                        'current_step' => 5,
-                        'updated_at'   => $now,
-                    ]);
-                    foreach ($assigns as $assignment) {
-                        if (!empty($assignment['personnel_id'])) {
-                            $personnelModel->update($assignment['personnel_id'], [
-                                'status'     => 'working',
-                                'updated_at' => $now,
-                            ]);
-                        }
-                        if (empty($assignment['dispatched_at'])) {
-                            $assignmentModel->update($assignment['id'], ['dispatched_at' => $now]);
-                        }
-                    }
-                    $logModel->logAction($tid, $this->currentUserId(), 'Job Started', 'System automatically started the joint collaboration ticket based on implementation date.');
-                }
+        }
+        $ticketIds = array_values(array_unique($ticketIds));
+
+        $assignmentsByTicket = [];
+        if (!empty($ticketIds)) {
+            $db = \Config\Database::connect();
+            $allAssignRows = $db->table('ticket_assignments ta')
+                ->select('ta.*, p.name as worker_name, p.specialty as worker_specialty, p.unit_id as worker_unit_id, u.code as worker_unit_code')
+                ->join('personnel p', 'p.id = ta.personnel_id', 'left')
+                ->join('units u', 'u.id = p.unit_id', 'left')
+                ->whereIn('ta.ticket_id', $ticketIds)
+                ->where('ta.completed_at IS NULL')
+                ->orderBy('ta.assigned_at', 'ASC')
+                ->get()->getResultArray();
+
+            foreach ($allAssignRows as $ar) {
+                $assignmentsByTicket[(string) $ar['ticket_id']][] = $ar;
             }
         }
 
-        // Enrich with assignment summary + personnel counts so the frontend can
-        // render the same ticket-list style without N+1 fetches.
-        $db = \Config\Database::connect();
         $tickets = [];
         foreach ($rows as $row) {
             $ticketId = $row['ticket_id'] ?? $row['id'] ?? null;
             if (!$ticketId) {
                 continue;
             }
-            $assignRows = $db->table('ticket_assignments ta')
-                ->select('ta.*, p.name as worker_name, p.specialty as worker_specialty, p.unit_id as worker_unit_id, u.code as worker_unit_code')
-                ->join('personnel p', 'p.id = ta.personnel_id', 'left')
-                ->join('units u', 'u.id = p.unit_id', 'left')
-                ->where('ta.ticket_id', $ticketId)
-                ->where('ta.completed_at IS NULL')
-                ->orderBy('ta.assigned_at', 'ASC')
-                ->get()->getResultArray();
+            $assignRows = $assignmentsByTicket[(string) $ticketId] ?? [];
 
             $myUnitAssigns = array_values(array_filter($assignRows, fn($a) => (int)($a['worker_unit_id'] ?? 0) === $unitId));
             $otherUnitAssigns = array_values(array_filter($assignRows, fn($a) => (int)($a['worker_unit_id'] ?? 0) !== $unitId));
@@ -567,6 +576,8 @@ class CollaborationController extends BaseController
             'stage'     => $stage,
             'tickets'   => $tickets,
             'count'     => count($tickets),
+            'page'      => $page,
+            'per_page'  => $perPage,
         ]);
     }
 
@@ -579,18 +590,27 @@ class CollaborationController extends BaseController
         $userRole   = $this->currentUserRole();
         $userUnitId = $this->currentUserUnitId();
 
-        if ($userRole === 'admin' && !$userUnitId) {
-            return $this->forbiddenResponse('Unit admin has no assigned unit.');
+        if ($userRole === 'admin') {
+            if (!$userUnitId) {
+                return $this->forbiddenResponse('Unit admin has no assigned unit.');
+            }
+            $unitId = $userUnitId;
+        } else {
+            $unitId = (int) ($this->request->getGet('unit_id') ?: ($userUnitId ?: 1));
         }
-
-        $unitId    = (int) ($this->request->getGet('unit_id') ?: ($userUnitId ?: 1));
         $direction = $this->request->getGet('direction') ?: 'all';
+        $page      = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage   = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 100)));
+        $offset    = ($page - 1) * $perPage;
 
-        $collaborations = $this->collabModel->getUnitCollaborations($unitId, $direction);
+        $collaborations = $this->collabModel->getUnitCollaborations($unitId, $direction, $perPage, $offset);
 
         return $this->successResponse('Unit collaborations retrieved successfully.', [
             'unit_id'        => $unitId,
             'collaborations' => $collaborations,
+            'count'          => count($collaborations),
+            'page'           => $page,
+            'per_page'       => $perPage,
         ]);
     }
 }

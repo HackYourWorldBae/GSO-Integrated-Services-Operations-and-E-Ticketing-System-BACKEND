@@ -45,12 +45,21 @@ class SpecialHolidayModel extends Model
 
 
     /**
+     * @var array<string, bool>
+     */
+    private static array $tableExistsMemo = [];
+
+    /**
      * Ensure the special_holidays table exists in case migrations have not been run.
      */
     public function ensureTableExists(): void
     {
         try {
             $db = $this->db;
+            $dbKey = (string) ($db->database ?? 'default') . ':' . $this->table;
+            if (!empty(self::$tableExistsMemo[$dbKey])) {
+                return;
+            }
             if (!$db->tableExists($this->table)) {
                 $forge = \Config\Database::forge();
                 $forge->addField([
@@ -106,6 +115,7 @@ class SpecialHolidayModel extends Model
                     'COLLATE'         => 'utf8mb4_unicode_ci',
                 ]);
             }
+            self::$tableExistsMemo[$dbKey] = true;
         } catch (\Throwable $e) {
             log_message('error', '[SpecialHolidayModel::ensureTableExists] ' . $e->getMessage());
         }

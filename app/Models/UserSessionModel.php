@@ -67,6 +67,67 @@ class UserSessionModel extends Model
     }
 
     /**
+     * Per-database memoization of the activity column name to avoid SHOW COLUMNS on every request.
+     *
+     * @var array<string, string|false>
+     */
+    private static array $activityColumnCache = [];
+
+    private function resolveActivityColumn(): ?string
+    {
+        $dbKey = (string) ($this->db->database ?? 'default') . ':' . $this->table;
+        if (!array_key_exists($dbKey, self::$activityColumnCache)) {
+            if ($this->db->fieldExists('last_activity', $this->table)) {
+                self::$activityColumnCache[$dbKey] = 'last_activity';
+            } elseif ($this->db->fieldExists('last_active', $this->table)) {
+                self::$activityColumnCache[$dbKey] = 'last_active';
+            } else {
+                self::$activityColumnCache[$dbKey] = false;
+            }
+        }
+
+        return self::$activityColumnCache[$dbKey] === false ? null : self::$activityColumnCache[$dbKey];
+    }
+
+    /**
+     * Validate session ownership and touch last activity in a single SELECT (throttled UPDATE >60s).
+     */
+    public function validateAndTouchSession(string $userId, string $sessionId): bool
+    {
+        try {
+            $actCol = $this->resolveActivityColumn();
+            $select = $actCol ? "id, {$actCol}" : 'id';
+
+            $session = $this->select($select)
+                            ->where('user_id', $userId)
+                            ->where('session_id', $sessionId)
+                            ->first();
+
+            if (empty($session)) {
+                return false;
+            }
+
+            if ($actCol && !empty($session[$actCol])) {
+                $lastTime = strtotime((string) $session[$actCol]);
+                if ($lastTime && (time() - $lastTime > 60)) {
+                    try {
+                        $this->update($session['id'], [
+                            $actCol => date('Y-m-d H:i:s'),
+                        ]);
+                    } catch (\Throwable $e) {
+                        log_message('error', '[UserSessionModel] validateAndTouchSession update error: ' . $e->getMessage());
+                    }
+                }
+            }
+
+            return true;
+        } catch (\Throwable $e) {
+            log_message('error', '[UserSessionModel] validateAndTouchSession error: ' . $e->getMessage());
+            return false; // Fail closed
+        }
+    }
+
+    /**
      * Check whether a given session ID is currently the single active session for the user.
      */
     public function isValidSession(string $userId, string $sessionId): bool
@@ -80,7 +141,7 @@ class UserSessionModel extends Model
             return !empty($session);
         } catch (\Throwable $e) {
             log_message('error', '[UserSessionModel] isValidSession error: ' . $e->getMessage());
-            return true; // Graceful fallback: do not lock user out if session lookup encounters schema issue
+            return false; // Fail closed: never allow access when session validity cannot be verified
         }
     }
 
@@ -90,32 +151,7 @@ class UserSessionModel extends Model
      */
     public function touchSession(string $userId, string $sessionId): void
     {
-        try {
-            $actCol = $this->db->fieldExists('last_activity', $this->table)
-                ? 'last_activity'
-                : ($this->db->fieldExists('last_active', $this->table) ? 'last_active' : null);
-
-            if (!$actCol) {
-                return;
-            }
-
-            $session = $this->select("id, {$actCol}")
-                            ->where('user_id', $userId)
-                            ->where('session_id', $sessionId)
-                            ->first();
-
-            if ($session && !empty($session[$actCol])) {
-                $lastTime = strtotime($session[$actCol]);
-                if ($lastTime && (time() - $lastTime > 60)) {
-                    $this->update($session['id'], [
-                        $actCol => date('Y-m-d H:i:s'),
-                    ]);
-                }
-            }
-        } catch (\Throwable $e) {
-            // Non-blocking: fail quietly on touch
-            log_message('error', '[UserSessionModel] touchSession error: ' . $e->getMessage());
-        }
+        $this->validateAndTouchSession($userId, $sessionId);
     }
 
     /**

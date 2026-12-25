@@ -50,18 +50,11 @@ class TicketFeedbackModel extends Model
         $year = (int)($filters['year'] ?? date('Y'));
         $quarter = (int)($filters['quarter'] ?? ceil(date('n') / 3));
         $month = (int)($filters['month'] ?? date('n'));
+        $date = $filters['date'] ?? null;
 
-        if ($period === 'year') {
-            $whereConditions[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $params[] = $year;
-        } elseif ($period === 'quarter') {
-            $whereConditions[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ? AND QUARTER(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $params[] = $year;
-            $params[] = $quarter;
-        } elseif ($period === 'month') {
-            $whereConditions[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ? AND MONTH(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $params[] = $year;
-            $params[] = $month;
+        $bounds = \App\Libraries\DateRangeHelper::buildPeriodBounds($period, $year, $quarter, $month, $date);
+        if ($bounds !== null) {
+            $whereConditions[] = \App\Libraries\DateRangeHelper::coalesceRange(['tf.created_at', 't.completed_at', 't.submitted_at'], $bounds, $params);
         }
 
         $whereSql = !empty($whereConditions) ? "WHERE " . implode(" AND ", $whereConditions) : "";
@@ -84,7 +77,7 @@ class TicketFeedbackModel extends Model
             $row['avg_courtesy'] ?? null,
             $row['avg_quality'] ?? null,
             $row['avg_efficiency'] ?? null,
-            $row['timeliness_rating'] ?? $row['avg_timeliness'] ?? null,
+            $row['avg_timeliness'] ?? null,
             $row['avg_cleanliness'] ?? null,
         ], fn($v) => $v !== null && is_numeric($v));
 

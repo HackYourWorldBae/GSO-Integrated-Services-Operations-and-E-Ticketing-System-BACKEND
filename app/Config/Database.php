@@ -33,7 +33,7 @@ class Database extends Config
         'DBDriver'     => 'MySQLi',
         'DBPrefix'     => '',
         'pConnect'     => false,
-        'DBDebug'      => true,
+        'DBDebug'      => false,
         'charset'      => 'utf8mb4',
         'DBCollat'     => 'utf8mb4_general_ci',
         'swapPre'      => '',
@@ -193,6 +193,9 @@ class Database extends Config
     public function __construct()
     {
         parent::__construct();
+
+        $this->default['DBDebug']  = ENVIRONMENT !== 'production';
+        $this->default['strictOn'] = ENVIRONMENT === 'production';
 
         // Ensure that we always set the database group to 'tests' if
         // we are currently running an automated test suite, so that

@@ -44,46 +44,103 @@ class SuperadminController extends BaseController
 
     /**
      * System-wide statistics for the Superadmin Overview dashboard.
+     * Uses single-pass GROUP BY aggregation + short-TTL cache instead of 31 COUNT(*) queries.
      */
     public function stats(): ResponseInterface
     {
-        $userStats = $this->userModel->getSystemUserStats();
+        $cacheKey = 'superadmin_dashboard_stats';
+        $payload = null;
 
-        // System ticket metrics
-        $db = Database::connect();
-        $totalTickets     = $db->table('tickets')->countAllResults();
-        $pendingTickets   = $db->table('tickets')->where('status', 'pending')->countAllResults();
-        $approvedTickets  = $db->table('tickets')->where('status', 'approved')->countAllResults();
-        $ongoingTickets   = $db->table('tickets')->whereIn('status', ['ongoing', 'processing'])->countAllResults();
-        $completedTickets = $db->table('tickets')->whereIn('status', ['closed', 'resolved', 'completed'])->countAllResults();
-        $cancelledTickets = $db->table('tickets')->where('status', 'cancelled')->countAllResults();
-        $declinedTickets  = $db->table('tickets')->where('status', 'declined')->countAllResults();
-
-        // Unit-level distribution
-        $unitMap = ['FGMU' => 1, 'LEAU' => 2, 'SSU' => 3];
-        $unitBreakdown = [];
-        foreach ($unitMap as $code => $id) {
-            $unitBreakdown[$code] = [
-                'total'     => $db->table('tickets')->where('unit_id', $id)->countAllResults(),
-                'active'    => $db->table('tickets')->where('unit_id', $id)->whereIn('status', ['pending', 'approved', 'ongoing', 'processing'])->countAllResults(),
-                'completed' => $db->table('tickets')->where('unit_id', $id)->whereIn('status', ['closed', 'resolved', 'completed'])->countAllResults(),
-                'declined'  => $db->table('tickets')->where('unit_id', $id)->where('status', 'declined')->countAllResults(),
-            ];
+        try {
+            $cached = cache()->get($cacheKey);
+            if (is_array($cached) && isset($cached['users'], $cached['tickets'])) {
+                $payload = $cached;
+            }
+        } catch (\Throwable $e) {
+            // Fall through to DB
         }
 
-        return $this->successResponse('System statistics retrieved successfully.', [
-            'users' => $userStats,
-            'tickets' => [
-                'total'     => $totalTickets,
-                'pending'   => $pendingTickets,
-                'approved'  => $approvedTickets,
-                'ongoing'   => $ongoingTickets,
-                'completed' => $completedTickets,
-                'cancelled' => $cancelledTickets,
-                'declined'  => $declinedTickets,
-                'by_unit'   => $unitBreakdown,
-            ]
-        ]);
+        if ($payload === null) {
+            $userStats = $this->userModel->getSystemUserStats();
+
+            // Single-pass ticket aggregation across status & unit_id
+            $db = Database::connect();
+            $rows = $db->table('tickets')
+                ->select('unit_id, status, COUNT(*) AS cnt')
+                ->groupBy('unit_id, status')
+                ->get()
+                ->getResultArray();
+
+            $totalTickets     = 0;
+            $pendingTickets   = 0;
+            $approvedTickets  = 0;
+            $ongoingTickets   = 0;
+            $completedTickets = 0;
+            $cancelledTickets = 0;
+            $declinedTickets  = 0;
+
+            $unitIdToCode = [1 => 'FGMU', 2 => 'LEAU', 3 => 'SSU'];
+            $unitBreakdown = [
+                'FGMU' => ['total' => 0, 'active' => 0, 'completed' => 0, 'declined' => 0],
+                'LEAU' => ['total' => 0, 'active' => 0, 'completed' => 0, 'declined' => 0],
+                'SSU'  => ['total' => 0, 'active' => 0, 'completed' => 0, 'declined' => 0],
+            ];
+
+            foreach ($rows as $row) {
+                $cnt    = (int) ($row['cnt'] ?? 0);
+                $status = strtolower((string) ($row['status'] ?? ''));
+                $uid    = (int) ($row['unit_id'] ?? 0);
+                $code   = $unitIdToCode[$uid] ?? null;
+
+                $totalTickets += $cnt;
+                if ($status === 'pending') {
+                    $pendingTickets += $cnt;
+                } elseif ($status === 'approved') {
+                    $approvedTickets += $cnt;
+                } elseif ($status === 'ongoing' || $status === 'processing') {
+                    $ongoingTickets += $cnt;
+                } elseif ($status === 'closed' || $status === 'resolved' || $status === 'completed') {
+                    $completedTickets += $cnt;
+                } elseif ($status === 'cancelled') {
+                    $cancelledTickets += $cnt;
+                } elseif ($status === 'declined') {
+                    $declinedTickets += $cnt;
+                }
+
+                if ($code !== null) {
+                    $unitBreakdown[$code]['total'] += $cnt;
+                    if (in_array($status, ['pending', 'approved', 'ongoing', 'processing'], true)) {
+                        $unitBreakdown[$code]['active'] += $cnt;
+                    } elseif (in_array($status, ['closed', 'resolved', 'completed'], true)) {
+                        $unitBreakdown[$code]['completed'] += $cnt;
+                    } elseif ($status === 'declined') {
+                        $unitBreakdown[$code]['declined'] += $cnt;
+                    }
+                }
+            }
+
+            $payload = [
+                'users' => $userStats,
+                'tickets' => [
+                    'total'     => $totalTickets,
+                    'pending'   => $pendingTickets,
+                    'approved'  => $approvedTickets,
+                    'ongoing'   => $ongoingTickets,
+                    'completed' => $completedTickets,
+                    'cancelled' => $cancelledTickets,
+                    'declined'  => $declinedTickets,
+                    'by_unit'   => $unitBreakdown,
+                ],
+            ];
+
+            try {
+                cache()->save($cacheKey, $payload, 30);
+            } catch (\Throwable $e) {
+                // Non-fatal
+            }
+        }
+
+        return $this->successResponse('System statistics retrieved successfully.', $payload);
     }
 
     /**
@@ -114,6 +171,10 @@ class SuperadminController extends BaseController
                     $db = \Config\Database::connect();
                     $raw = $db->table('users')->orderBy('created_at', 'DESC')->get($perPage, $offset)->getResultArray();
                     if (!empty($raw)) {
+                        foreach ($raw as &$r) {
+                            unset($r['password_hash']);
+                        }
+                        unset($r);
                         $users = $raw;
                     }
                 } catch (\Throwable $ignored) {}
@@ -152,6 +213,10 @@ class SuperadminController extends BaseController
             try {
                 $db = \Config\Database::connect();
                 $fallbackUsers = $db->table('users')->orderBy('created_at', 'DESC')->get(15, 0)->getResultArray();
+                foreach ($fallbackUsers as &$fu) {
+                    unset($fu['password_hash']);
+                }
+                unset($fu);
                 $fallbackTotal = (int) $db->table('users')->countAllResults();
             } catch (\Throwable $e2) {
                 log_message('critical', '[SuperadminController::users] Emergency fallback failed: ' . $e2->getMessage());
@@ -261,7 +326,7 @@ class SuperadminController extends BaseController
             ]);
         } catch (\Throwable $e) {
             log_message('error', '[SuperadminController::archiveInactiveUsers] Error: ' . $e->getMessage());
-            return $this->errorResponse('Failed to archive inactive users: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Failed to archive inactive users.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -275,6 +340,7 @@ class SuperadminController extends BaseController
             if (!$user) {
                 return $this->notFoundResponse('User account not found.');
             }
+            unset($user['password_hash']);
 
             // Hydrate unit details if available
             $user['unit_name'] = null;
@@ -318,6 +384,7 @@ class SuperadminController extends BaseController
             if (!$user) {
                 return $this->notFoundResponse('User account not found.');
             }
+            unset($user['password_hash']);
             return $this->successResponse('User details retrieved successfully.', $user);
         }
     }
@@ -342,7 +409,7 @@ class SuperadminController extends BaseController
             'first_name'        => 'required|max_length[100]',
             'last_name'         => 'required|max_length[100]',
             'email'             => $emailRule,
-            'password'          => 'required|min_length[6]',
+            'password'          => 'required|min_length[8]|max_length[64]',
             'confirm_password'  => 'permit_empty|matches[password]',
             'role'              => 'required|in_list[student,employee,admin,staff,director,superadmin,worker]',
             'status'            => 'permit_empty|in_list[Active,Pending,Rejected,Suspended,Archived]',
@@ -356,6 +423,14 @@ class SuperadminController extends BaseController
             return $this->errorResponse(
                 'Validation failed. Please check form fields.',
                 $this->validator->getErrors(),
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
+
+        if ($pwdError = validate_strong_password((string) ($body['password'] ?? ''))) {
+            return $this->errorResponse(
+                $pwdError,
+                ['password' => [$pwdError]],
                 ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
             );
         }
@@ -523,7 +598,10 @@ class SuperadminController extends BaseController
 
         $errors = $this->userModel->errors() ?: [];
         $dbError = $this->userModel->db->error();
-        $message = !empty($errors) ? implode(' ', $errors) : ($dbError['message'] ?? 'Failed to create user account.');
+        if (!empty($dbError['message'])) {
+            log_message('error', '[SuperadminController::createUser] DB error: ' . $dbError['message']);
+        }
+        $message = !empty($errors) ? implode(' ', $errors) : 'Failed to create user account.';
         return $this->errorResponse($message, $errors, ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
     }
 
@@ -553,7 +631,7 @@ class SuperadminController extends BaseController
             'contact_number' => 'permit_empty|max_length[30]',
             'unit_id'        => 'permit_empty',
             'specialty'      => 'permit_empty|max_length[100]',
-            'password'       => 'permit_empty|min_length[6]',
+            'password'       => 'permit_empty|min_length[8]|max_length[64]',
         ];
 
         if (!$this->validateData($body, $rules)) {
@@ -562,6 +640,16 @@ class SuperadminController extends BaseController
                 $this->validator->getErrors(),
                 ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
             );
+        }
+
+        if (!empty($body['password'])) {
+            if ($pwdError = validate_strong_password((string) $body['password'])) {
+                return $this->errorResponse(
+                    $pwdError,
+                    ['password' => [$pwdError]],
+                    ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
         }
 
         $caps = $this->userModel->getSchemaCapabilities();
@@ -578,11 +666,12 @@ class SuperadminController extends BaseController
             }
         }
 
-        // Policy: Registered user accounts (student, employee) cannot be edited by the Superadmin
-        if (in_array($existing['role'], ['student', 'employee'])) {
-            if (isset($body['first_name']) || isset($body['last_name']) || isset($body['email']) || isset($body['password']) || isset($body['role']) || isset($body['student_id_number'])) {
+        // Policy: Registered user accounts (student, employee) cannot be edited by the Superadmin (status only)
+        if (in_array($existing['role'], ['student', 'employee'], true)) {
+            $disallowedKeys = array_diff(array_keys($body), ['status']);
+            if (!empty($disallowedKeys)) {
                 return $this->errorResponse(
-                    'Registered user accounts (Students & Employees) cannot be edited by the Super Administrator. You may only suspend or delete the account.',
+                    'Registered user accounts (Students & Employees) cannot be edited by the Super Administrator. You may only suspend, archive, reject, or delete the account.',
                     [],
                     ResponseInterface::HTTP_FORBIDDEN
                 );
@@ -693,6 +782,17 @@ class SuperadminController extends BaseController
                 }
             }
 
+            // Revoke active sessions when password, role, unit, or status (to restricted state) changes
+            $passwordChanged = !empty($body['password']);
+            $roleChanged     = array_key_exists('role', $updateData) && $updateData['role'] !== ($existing['role'] ?? null);
+            $unitChanged     = array_key_exists('unit_id', $updateData) && (int) ($updateData['unit_id'] ?? 0) !== (int) ($existing['unit_id'] ?? 0);
+            $statusRevoked   = isset($updateData['status']) && in_array($updateData['status'], ['Suspended', 'Archived', 'Rejected'], true);
+            if ($passwordChanged || $roleChanged || $unitChanged || $statusRevoked) {
+                try {
+                    (new \App\Models\UserSessionModel())->destroyUserSession($id);
+                } catch (\Throwable $ignored) {}
+            }
+
             $safeUser = $this->userModel->getSafeUser($id);
 
             $this->activityLogModel->logEvent([
@@ -709,7 +809,10 @@ class SuperadminController extends BaseController
 
         $errors = $this->userModel->errors() ?: [];
         $dbError = $this->userModel->db->error();
-        $message = !empty($errors) ? implode(' ', $errors) : ($dbError['message'] ?? 'Failed to update user account.');
+        if (!empty($dbError['message'])) {
+            log_message('error', '[SuperadminController::updateUser] DB error: ' . $dbError['message']);
+        }
+        $message = !empty($errors) ? implode(' ', $errors) : 'Failed to update user account.';
         return $this->errorResponse($message, $errors, ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
     }
 
@@ -740,9 +843,9 @@ class SuperadminController extends BaseController
         }
 
         if ($this->userModel->skipValidation(true)->update($id, $updateData)) {
-            if (in_array($newStatus, ['Suspended', 'Archived'], true)) {
+            if (in_array($newStatus, ['Suspended', 'Archived', 'Rejected'], true)) {
                 $sessionModel = new \App\Models\UserSessionModel();
-                $sessionModel->where('user_id', $id)->delete();
+                $sessionModel->destroyUserSession($id);
             }
 
             $safeUser = $this->userModel->getSafeUser($id);
@@ -792,11 +895,30 @@ class SuperadminController extends BaseController
 
         // Clean up sessions before permanent deletion
         $sessionModel = new \App\Models\UserSessionModel();
-        $sessionModel->where('user_id', $id)->delete();
+        $sessionModel->destroyUserSession($id);
 
         // If user was a worker, decouple from personnel roster to prevent orphan FK
         if ($existing['role'] === 'worker') {
             (new \App\Models\PersonnelModel())->where('user_id', $id)->set(['user_id' => null])->update();
+        }
+
+        // RA 10173 data disposal: remove personal media files from disk safely
+        $uploadsRoot = realpath(WRITEPATH . 'uploads');
+        if ($uploadsRoot !== false) {
+            foreach (['id_card_image', 'id_selfie_image', 'avatar_path', 'signature_path'] as $mediaField) {
+                $relPath = trim((string) ($existing[$mediaField] ?? ''));
+                if ($relPath === '') {
+                    continue;
+                }
+                $relPath = ltrim(str_replace('\\', '/', $relPath), '/');
+                if (str_starts_with($relPath, 'uploads/')) {
+                    $relPath = substr($relPath, 8);
+                }
+                $candidate = realpath($uploadsRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relPath));
+                if ($candidate !== false && str_starts_with($candidate, $uploadsRoot . DIRECTORY_SEPARATOR) && is_file($candidate)) {
+                    @unlink($candidate);
+                }
+            }
         }
 
         $this->activityLogModel->logEvent([
@@ -831,7 +953,8 @@ class SuperadminController extends BaseController
 
         if (!$updated) {
             $dbError = $this->userModel->db->error();
-            return $this->errorResponse('Failed to verify user: ' . ($dbError['message'] ?? 'Database error'), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', '[SuperadminController::verifyUser] DB error: ' . ($dbError['message'] ?? 'unknown'));
+            return $this->errorResponse('Failed to verify user due to an internal database error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         $safeUser = $this->userModel->getSafeUser($id);
@@ -882,8 +1005,14 @@ class SuperadminController extends BaseController
 
         if (!$updated) {
             $dbError = $this->userModel->db->error();
-            return $this->errorResponse('Failed to reject user verification: ' . ($dbError['message'] ?? 'Database error'), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', '[SuperadminController::rejectVerification] DB error: ' . ($dbError['message'] ?? 'unknown'));
+            return $this->errorResponse('Failed to reject user verification due to an internal database error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
+
+        // Revoke active sessions on verification rejection
+        try {
+            (new \App\Models\UserSessionModel())->destroyUserSession($id);
+        } catch (\Throwable $ignored) {}
 
         $safeUser = $this->userModel->getSafeUser($id);
 
@@ -924,62 +1053,6 @@ class SuperadminController extends BaseController
         $offset = max(0, (int) ($this->request->getGet('offset') ?? 0));
 
         $db = Database::connect();
-        try {
-            $db->query("SET time_zone = '+08:00'");
-        } catch (\Throwable $ignored) {}
-
-        // Auto-seed/backfill initial ticket event logs if ticket_logs table is currently empty
-        $countLogs = $db->table('ticket_logs')->countAllResults();
-        if ($countLogs === 0) {
-            $existingTickets = $db->table('tickets')
-                                  ->select('id, user_id, status, title, service_type, decline_reason, submitted_at, reviewed_at, reviewed_by, completed_at, updated_at')
-                                  ->orderBy('submitted_at', 'ASC')
-                                  ->get()
-                                  ->getResultArray();
-
-            foreach ($existingTickets as $t) {
-                $subTime = !empty($t['submitted_at']) ? $t['submitted_at'] : (!empty($t['updated_at']) ? $t['updated_at'] : date('Y-m-d H:i:s'));
-                $serviceName = !empty($t['service_type']) ? $t['service_type'] : (!empty($t['title']) ? $t['title'] : 'Service Request');
-
-                // 1. Initial Submission log
-                $db->table('ticket_logs')->insert([
-                    'ticket_id'  => $t['id'],
-                    'user_id'    => !empty($t['user_id']) ? $t['user_id'] : null,
-                    'action'     => 'Ticket Submitted',
-                    'details'    => 'Initial service ticket submission: ' . $serviceName,
-                    'created_at' => $subTime,
-                ]);
-
-                // 2. Lifecycle Progression log if status advanced beyond pending
-                $status = strtolower($t['status'] ?? '');
-                if (!empty($status) && $status !== 'pending') {
-                    $actionName = 'Status Updated';
-                    $details    = 'Ticket status progressed to: ' . ucfirst(str_replace('_', ' ', $status));
-                    $actor      = !empty($t['reviewed_by']) ? $t['reviewed_by'] : null;
-                    $actionTime = !empty($t['reviewed_at']) ? $t['reviewed_at'] : date('Y-m-d H:i:s', strtotime($subTime) + 1800);
-
-                    if ($status === 'declined') {
-                        $actionName = 'Ticket Declined';
-                        $details    = 'Ticket declined. Reason: ' . (!empty($t['decline_reason']) ? $t['decline_reason'] : 'Requirements incomplete or out of operational scope.');
-                    } elseif (in_array($status, ['approved', 'in_progress', 'ongoing', 'active', 'processing'])) {
-                        $actionName = 'Ticket Approved';
-                        $details    = 'Ticket approved for operations and scheduling';
-                    } elseif (in_array($status, ['completed', 'closed', 'resolved'])) {
-                        $actionName = 'Ticket Completed';
-                        $details    = 'Work order successfully completed, inspected, and signed off.';
-                        $actionTime = !empty($t['completed_at']) ? $t['completed_at'] : date('Y-m-d H:i:s', strtotime($subTime) + 7200);
-                    }
-
-                    $db->table('ticket_logs')->insert([
-                        'ticket_id'  => $t['id'],
-                        'user_id'    => $actor,
-                        'action'     => $actionName,
-                        'details'    => $details,
-                        'created_at' => $actionTime,
-                    ]);
-                }
-            }
-        }
 
         $builder = $db->table('ticket_logs')
                       ->select('ticket_logs.*, users.first_name, users.last_name, users.email, users.role as user_role, tickets.status as ticket_status, tickets.location as college_building, tickets.location, tickets.office_room, tickets.title as ticket_title, tickets.service_type')
@@ -1113,20 +1186,17 @@ class SuperadminController extends BaseController
             : "System Admin deactivated Emergency Maintenance Mode. Normal platform access restored.";
 
         try {
-            $this->activityLogModel->insert([
+            $this->activityLogModel->logEvent([
                 'actor_id'       => $userId,
                 'event_type'     => $eventType,
                 'severity'       => $severity,
-                'ip_address'     => service('request')->getIPAddress() ?? '127.0.0.1',
-                'user_agent'     => (string) service('request')->getUserAgent(),
                 'device_summary' => 'System Governance',
                 'details'        => $details,
-                'metadata'       => json_encode([
+                'metadata'       => [
                     'active'            => $active,
                     'countdown_seconds' => $countdown,
                     'message'           => $message,
-                ]),
-                'created_at'     => date('Y-m-d H:i:s'),
+                ],
             ]);
         } catch (\Throwable $ignored) {}
 

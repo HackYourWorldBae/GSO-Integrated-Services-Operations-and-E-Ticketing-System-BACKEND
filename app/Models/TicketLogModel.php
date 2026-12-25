@@ -41,14 +41,9 @@ class TicketLogModel extends Model
                 'created_at' => date('Y-m-d H:i:s'),
             ];
 
-            // Gracefully adapt to both 3NF standard 'details' column and legacy 'notes' column
-            if ($this->db->fieldExists('details', $this->table)) {
-                $logData['details'] = $details;
-            } elseif ($this->db->fieldExists('notes', $this->table)) {
-                $logData['notes'] = $details;
-            } else {
-                $logData['details'] = $details;
-            }
+            // Gracefully adapt to both 3NF standard 'details' column and legacy 'notes' column (memoized per DB)
+            $detailField = $this->resolveDetailColumn();
+            $logData[$detailField ?: 'details'] = $details;
 
             return (bool) $this->insert($logData);
         } catch (\Throwable $e) {
@@ -58,12 +53,34 @@ class TicketLogModel extends Model
     }
 
     /**
+     * @var array<string, string>
+     */
+    private static array $detailColumnCache = [];
+
+    private function resolveDetailColumn(): string
+    {
+        $dbKey = (string) ($this->db->database ?? 'default') . ':' . $this->table;
+        if (!array_key_exists($dbKey, self::$detailColumnCache)) {
+            if ($this->db->fieldExists('details', $this->table)) {
+                self::$detailColumnCache[$dbKey] = 'details';
+            } elseif ($this->db->fieldExists('notes', $this->table)) {
+                self::$detailColumnCache[$dbKey] = 'notes';
+            } else {
+                self::$detailColumnCache[$dbKey] = '';
+            }
+        }
+
+        return self::$detailColumnCache[$dbKey];
+    }
+
+    /**
      * Get all logs for a ticket, ordered chronologically.
      */
     public function getByTicket(string $ticketId): array
     {
         $db = \Config\Database::connect();
-        $detailCol = $db->fieldExists('details', 'ticket_logs') ? 'tl.details' : ($db->fieldExists('notes', 'ticket_logs') ? 'tl.notes' : "''");
+        $col = $this->resolveDetailColumn();
+        $detailCol = $col !== '' ? "tl.{$col}" : "''";
 
         return $db->query("
             SELECT tl.id, tl.ticket_id, tl.user_id, tl.action,

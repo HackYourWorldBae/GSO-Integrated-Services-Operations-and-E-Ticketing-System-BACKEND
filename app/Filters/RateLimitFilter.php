@@ -38,17 +38,20 @@ class RateLimitFilter implements FilterInterface
         // unauthenticated routes (login endpoint, etc.) where JWT hasn't been
         // validated yet. This prevents one user from consuming another user's quota
         // when they share a NAT IP.
-        $payload   = RequestContext::getJwtPayload();
-        $identity  = !empty($payload['id']) ? 'user_' . $payload['id'] : $request->getIPAddress();
-        $key       = md5($identity . '_' . $request->getUri()->getPath());
+        $payload        = RequestContext::getJwtPayload();
+        $identity       = !empty($payload['id']) ? 'user_' . $payload['id'] : $request->getIPAddress();
+        $normalizedPath = preg_replace('#/+#', '/', strtolower(trim($request->getUri()->getPath(), '/')));
+        $key            = md5($identity . '_' . $normalizedPath);
 
         if ($throttler->check($key, $capacity, $seconds) === false) {
-            $response = Services::response();
+            $retryAfter = max(1, (int) ceil($throttler->getTokenTime()));
+            $response   = Services::response();
             $response->setStatusCode(ResponseInterface::HTTP_TOO_MANY_REQUESTS);
+            $response->setHeader('Retry-After', (string) $retryAfter);
             $response->setJSON([
-                'status'     => 'error',
-                'message'    => 'Too many requests. Please slow down and try again later.',
-                'error_code' => 'RATE_LIMIT_EXCEEDED',
+                'status'  => false,
+                'message' => 'Too many requests. Please slow down and try again later.',
+                'code'    => 'RATE_LIMIT_EXCEEDED',
             ]);
 
             return $response;

@@ -130,6 +130,10 @@ _modules/*
 
 /results/
 /phpunit*.xml
+# Environment & secret files
+*.env
+!.env.example
+backup.env
 writable/gcp-credentials.json
 writable/google_service_account.json
 writable/backups/*
@@ -137,6 +141,3 @@ writable/backups/*
 
 # Database dumps & DDL files
 *.sql
-!gso_db_dump.sql
-!Hostinger Database Updates/
-!Hostinger Database Updates/*.sql

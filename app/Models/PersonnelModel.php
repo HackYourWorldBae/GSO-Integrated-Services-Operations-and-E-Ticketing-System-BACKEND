@@ -47,41 +47,69 @@ class PersonnelModel extends Model
             return [];
         }
 
-        // Auto-heal unlinked personnel records if a matching worker user account exists
-        foreach ($personnel as &$p) {
-            if (empty($p['user_id'])) {
-                $pName = trim((string)($p['name'] ?? ''));
-                if (!empty($pName)) {
-                    $matchedUser = $db->table('users')
-                        ->groupStart()
-                            ->where('role', 'worker')
-                            ->orWhere('role', 'personnel')
-                            ->orWhere('role', 'staff')
-                        ->groupEnd()
-                        ->groupStart()
-                            ->where('unit_id', $unitId)
-                            ->orWhere('unit_id IS NULL')
-                        ->groupEnd()
-                        ->groupStart()
-                            ->where("TRIM(LOWER(CONCAT(first_name, ' ', last_name))) = " . $db->escape(strtolower($pName)), null, false)
-                            ->orWhere("REPLACE(LOWER(CONCAT(first_name, last_name)), ' ', '') = REPLACE(LOWER(" . $db->escape($pName) . "), ' ', '')", null, false)
-                        ->groupEnd()
-                        ->get()->getRowArray();
-
-                    if ($matchedUser) {
-                        try {
-                            $db->table('personnel')->where('id', $p['id'])->update([
-                                'user_id'    => $matchedUser['id'],
-                                'updated_at' => date('Y-m-d H:i:s'),
-                            ]);
-                            $p['user_id'] = $matchedUser['id'];
-                        } catch (\Throwable $ignored) {
-                        }
-                    }
-                }
+        // Auto-heal unlinked personnel records in a single bulk query if any lack user_id
+        $hasUnlinked = false;
+        foreach ($personnel as $pCheck) {
+            if (empty($pCheck['user_id']) && trim((string) ($pCheck['name'] ?? '')) !== '') {
+                $hasUnlinked = true;
+                break;
             }
         }
-        unset($p);
+
+        if ($hasUnlinked) {
+            try {
+                $candidateUsers = $db->table('users')
+                    ->select('id, first_name, last_name')
+                    ->whereIn('role', ['worker', 'personnel', 'staff'])
+                    ->groupStart()
+                        ->where('unit_id', $unitId)
+                        ->orWhere('unit_id IS NULL', null, false)
+                    ->groupEnd()
+                    ->get()
+                    ->getResultArray();
+
+                $nameMap = [];
+                foreach ($candidateUsers as $cu) {
+                    $spaced = strtolower(trim(($cu['first_name'] ?? '') . ' ' . ($cu['last_name'] ?? '')));
+                    $compact = str_replace(' ', '', $spaced);
+                    if ($spaced !== '' && !isset($nameMap[$spaced])) {
+                        $nameMap[$spaced] = $cu['id'];
+                    }
+                    if ($compact !== '' && !isset($nameMap[$compact])) {
+                        $nameMap[$compact] = $cu['id'];
+                    }
+                }
+
+                $batchUpdates = [];
+                $now = date('Y-m-d H:i:s');
+                foreach ($personnel as &$p) {
+                    if (!empty($p['user_id'])) {
+                        continue;
+                    }
+                    $pName = trim((string) ($p['name'] ?? ''));
+                    if ($pName === '') {
+                        continue;
+                    }
+                    $lowerName = strtolower($pName);
+                    $compactName = str_replace(' ', '', $lowerName);
+                    $matchedUserId = $nameMap[$lowerName] ?? $nameMap[$compactName] ?? null;
+                    if ($matchedUserId) {
+                        $p['user_id'] = $matchedUserId;
+                        $batchUpdates[] = [
+                            'id'         => $p['id'],
+                            'user_id'    => $matchedUserId,
+                            'updated_at' => $now,
+                        ];
+                    }
+                }
+                unset($p);
+
+                if (!empty($batchUpdates)) {
+                    $db->table('personnel')->updateBatch($batchUpdates, 'id');
+                }
+            } catch (\Throwable $ignored) {
+            }
+        }
 
         $personnelIds = array_column($personnel, 'id');
         $userIds = array_values(array_filter(array_column($personnel, 'user_id')));

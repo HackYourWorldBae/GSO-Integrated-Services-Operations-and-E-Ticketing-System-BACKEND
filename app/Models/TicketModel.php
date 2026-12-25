@@ -97,12 +97,14 @@ class TicketModel extends Model
      */
     public function getActiveByUser(string $userId, ?int $limit = null, ?int $offset = null): array
     {
-        $db = \Config\Database::connect();
-
         $builder = $this->where('user_id', $userId)
                     ->where('(is_archived = 0 OR is_archived IS NULL)')
                     ->whereNotIn('status', ['closed', 'completed', 'declined', 'cancelled'])
-                    ->where("id NOT IN (SELECT ticket_id FROM ticket_feedbacks WHERE user_id = {$db->escape($userId)})")
+                    ->whereNotIn('id', static function ($sub) use ($userId) {
+                        return $sub->select('ticket_id')
+                                   ->from('ticket_feedbacks')
+                                   ->where('user_id', $userId);
+                    })
                     ->orderBy('submitted_at', 'DESC');
 
         if ($limit !== null) {
@@ -113,20 +115,45 @@ class TicketModel extends Model
     }
 
     /**
+     * Count active tickets for a user (used for accurate pagination metadata).
+     */
+    public function countActiveByUser(string $userId): int
+    {
+        return (int) $this->where('user_id', $userId)
+                    ->where('(is_archived = 0 OR is_archived IS NULL)')
+                    ->whereNotIn('status', ['closed', 'completed', 'declined', 'cancelled'])
+                    ->whereNotIn('id', static function ($sub) use ($userId) {
+                        return $sub->select('ticket_id')
+                                   ->from('ticket_feedbacks')
+                                   ->where('user_id', $userId);
+                    })
+                    ->countAllResults();
+    }
+
+    /**
+     * Check whether a user has any resolved ticket still awaiting rating (for the submission gate).
+     */
+    public function hasUnratedTicketForUser(string $userId): bool
+    {
+        return $this->where('user_id', $userId)
+                    ->where('(is_archived = 0 OR is_archived IS NULL)')
+                    ->whereIn('status', ['resolved'])
+                    ->whereNotIn('id', static function ($sub) use ($userId) {
+                        return $sub->select('ticket_id')
+                                   ->from('ticket_feedbacks')
+                                   ->where('user_id', $userId);
+                    })
+                    ->countAllResults() > 0;
+    }
+
+    /**
      * Get all archived/completed tickets for a specific user.
      * Includes any ticket that is fully closed/archived, has a terminal status,
      * or has feedback submitted by the user.
      */
-    public function getArchivedByUser(string $userId, ?int $limit = null, ?int $offset = null): array
+    public function getArchivedByUser(string $userId, ?int $limit = null, ?int $offset = null, ?string $search = null, ?int $unitId = null): array
     {
-        $db = \Config\Database::connect();
-
-        $builder = $this->where('user_id', $userId)
-                    ->groupStart()
-                        ->where('is_archived', 1)
-                        ->orWhereIn('status', ['closed', 'completed', 'declined', 'cancelled'])
-                        ->orWhere("id IN (SELECT ticket_id FROM ticket_feedbacks WHERE user_id = {$db->escape($userId)})")
-                    ->groupEnd()
+        $builder = $this->buildArchivedByUserQuery($userId, $search, $unitId)
                     ->orderBy('submitted_at', 'DESC');
 
         if ($limit !== null) {
@@ -134,6 +161,43 @@ class TicketModel extends Model
         }
 
         return $builder->findAll();
+    }
+
+    public function countArchivedByUser(string $userId, ?string $search = null, ?int $unitId = null): int
+    {
+        return (int) $this->buildArchivedByUserQuery($userId, $search, $unitId)->countAllResults();
+    }
+
+    private function buildArchivedByUserQuery(string $userId, ?string $search = null, ?int $unitId = null): self
+    {
+        $builder = $this->where('user_id', $userId)
+                    ->groupStart()
+                        ->where('is_archived', 1)
+                        ->orWhereIn('status', ['closed', 'completed', 'declined', 'cancelled'])
+                        ->orWhereIn('id', static function ($sub) use ($userId) {
+                            return $sub->select('ticket_id')
+                                       ->from('ticket_feedbacks')
+                                       ->where('user_id', $userId);
+                        })
+                    ->groupEnd();
+
+        if ($unitId !== null && $unitId > 0) {
+            $builder->where('unit_id', $unitId);
+        }
+
+        $term = trim((string) $search);
+        if ($term !== '') {
+            $builder->groupStart()
+                ->like('id', $term)
+                ->orLike('title', $term)
+                ->orLike('service_type', $term)
+                ->orLike('description', $term)
+                ->orLike('location', $term)
+                ->orLike('office_room', $term)
+            ->groupEnd();
+        }
+
+        return $builder;
     }
 
     /**
@@ -291,24 +355,34 @@ class TicketModel extends Model
      */
     public function generateTicketId(string $unitCode, int $unitId, int $batchOffset = 0): string
     {
-        $year   = date('Y');
-        $prefix = strtoupper($unitCode) . '-TIC-';
-        $suffix = '-' . $year;
-        $like   = $prefix . '%' . $suffix;
+        $year     = date('Y');
+        $prefix   = strtoupper($unitCode) . '-TIC-';
+        $suffix   = '-' . $year;
+        $like     = $prefix . '%' . $suffix;
+        $db       = \Config\Database::connect();
+        $isMySql  = strtolower($db->DBDriver ?? '') === 'mysqli';
+        $lockName = "gso_seq_{$unitCode}_TIC_{$year}";
 
-        // Use the active transaction connection so that rows inserted earlier
-        // in the same transaction are visible to this MAX() query.
-        $db  = \Config\Database::connect();
-        $row = $db->query(
-            "SELECT MAX(CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(id, '-TIC-', -1), ?, 1) AS UNSIGNED)) AS max_seq
-             FROM tickets
-             WHERE unit_id = ? AND id LIKE ?",
-            [$suffix, $unitId, $like]
-        )->getRowArray();
+        if ($isMySql) {
+            $db->query('SELECT GET_LOCK(?, 10)', [$lockName]);
+        }
 
-        $next = (int) ($row['max_seq'] ?? 0) + 1 + $batchOffset;
+        try {
+            $row = $db->query(
+                "SELECT MAX(CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(id, '-TIC-', -1), ?, 1) AS UNSIGNED)) AS max_seq
+                 FROM tickets
+                 WHERE unit_id = ? AND id LIKE ?",
+                [$suffix, $unitId, $like]
+            )->getRowArray();
 
-        return $prefix . $next . $suffix;
+            $next = (int) ($row['max_seq'] ?? 0) + 1 + $batchOffset;
+
+            return $prefix . $next . $suffix;
+        } finally {
+            if ($isMySql) {
+                $db->query('SELECT RELEASE_LOCK(?)', [$lockName]);
+            }
+        }
     }
 
     /**
@@ -317,22 +391,34 @@ class TicketModel extends Model
      */
     public function generateProjectId(string $unitCode, int $unitId, int $batchOffset = 0): string
     {
-        $year   = date('Y');
-        $prefix = strtoupper($unitCode) . '-PRJ-';
-        $suffix = '-' . $year;
-        $like   = $prefix . '%' . $suffix;
+        $year     = date('Y');
+        $prefix   = strtoupper($unitCode) . '-PRJ-';
+        $suffix   = '-' . $year;
+        $like     = $prefix . '%' . $suffix;
+        $db       = \Config\Database::connect();
+        $isMySql  = strtolower($db->DBDriver ?? '') === 'mysqli';
+        $lockName = "gso_seq_{$unitCode}_PRJ_{$year}";
 
-        $db  = \Config\Database::connect();
-        $row = $db->query(
-            "SELECT MAX(CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(id, '-PRJ-', -1), ?, 1) AS UNSIGNED)) AS max_seq
-             FROM tickets
-             WHERE unit_id = ? AND id LIKE ?",
-            [$suffix, $unitId, $like]
-        )->getRowArray();
+        if ($isMySql) {
+            $db->query('SELECT GET_LOCK(?, 10)', [$lockName]);
+        }
 
-        $next = (int) ($row['max_seq'] ?? 0) + 1 + $batchOffset;
+        try {
+            $row = $db->query(
+                "SELECT MAX(CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(id, '-PRJ-', -1), ?, 1) AS UNSIGNED)) AS max_seq
+                 FROM tickets
+                 WHERE unit_id = ? AND id LIKE ?",
+                [$suffix, $unitId, $like]
+            )->getRowArray();
 
-        return $prefix . $next . $suffix;
+            $next = (int) ($row['max_seq'] ?? 0) + 1 + $batchOffset;
+
+            return $prefix . $next . $suffix;
+        } finally {
+            if ($isMySql) {
+                $db->query('SELECT RELEASE_LOCK(?)', [$lockName]);
+            }
+        }
     }
 
     /**
@@ -400,54 +486,73 @@ class TicketModel extends Model
         $filterLabel = 'All Time';
 
         if ($period !== 'all') {
-            $whereUnit = $unitId !== null ? "unit_id = " . (int)$unitId . " AND " : "";
+            $unitPrefix = $unitId !== null ? 'unit_id = ? AND ' : '';
+            $unitBind   = $unitId !== null ? [(int) $unitId] : [];
+            $subCond    = '1=1';
+            $resCond    = "status IN ('resolved', 'closed')";
+            $decCond    = "status = 'declined'";
+            $subBinds   = $unitBind;
+            $resBinds   = $unitBind;
+            $decBinds   = $unitBind;
 
             if ($period === 'year') {
-                $subCond = "YEAR(submitted_at) = {$year}";
-                $resCond = "status IN ('resolved', 'closed') AND YEAR(COALESCE(completed_at, submitted_at)) = {$year}";
-                $decCond = "status = 'declined' AND YEAR(COALESCE(reviewed_at, updated_at, submitted_at)) = {$year}";
+                $subCond = 'YEAR(submitted_at) = ?';
+                $bounds = \App\Libraries\DateRangeHelper::buildPeriodBounds('year', $year);
+                $subCond = \App\Libraries\DateRangeHelper::singleColumnRange('submitted_at', $bounds, $subBinds);
+                $resCond = "status IN ('resolved', 'closed') AND " . \App\Libraries\DateRangeHelper::coalesceRange(['completed_at', 'submitted_at'], $bounds, $resBinds);
+                $decCond = "status = 'declined' AND " . \App\Libraries\DateRangeHelper::coalesceRange(['reviewed_at', 'updated_at', 'submitted_at'], $bounds, $decBinds);
                 $filterLabel = "Year {$year}";
             } elseif ($period === 'quarter') {
-                $subCond = "YEAR(submitted_at) = {$year} AND QUARTER(submitted_at) = {$quarter}";
-                $resCond = "status IN ('resolved', 'closed') AND YEAR(COALESCE(completed_at, submitted_at)) = {$year} AND QUARTER(COALESCE(completed_at, submitted_at)) = {$quarter}";
-                $decCond = "status = 'declined' AND YEAR(COALESCE(reviewed_at, updated_at, submitted_at)) = {$year} AND QUARTER(COALESCE(reviewed_at, updated_at, submitted_at)) = {$quarter}";
+                $bounds = \App\Libraries\DateRangeHelper::buildPeriodBounds('quarter', $year, $quarter);
+                $subCond = \App\Libraries\DateRangeHelper::singleColumnRange('submitted_at', $bounds, $subBinds);
+                $resCond = "status IN ('resolved', 'closed') AND " . \App\Libraries\DateRangeHelper::coalesceRange(['completed_at', 'submitted_at'], $bounds, $resBinds);
+                $decCond = "status = 'declined' AND " . \App\Libraries\DateRangeHelper::coalesceRange(['reviewed_at', 'updated_at', 'submitted_at'], $bounds, $decBinds);
                 $qLabels = [1 => 'Q1 (Jan - Mar)', 2 => 'Q2 (Apr - Jun)', 3 => 'Q3 (Jul - Sep)', 4 => 'Q4 (Oct - Dec)'];
                 $filterLabel = ($qLabels[$quarter] ?? "Q{$quarter}") . " {$year}";
             } elseif ($period === 'month') {
-                $subCond = "YEAR(submitted_at) = {$year} AND MONTH(submitted_at) = {$month}";
-                $resCond = "status IN ('resolved', 'closed') AND YEAR(COALESCE(completed_at, submitted_at)) = {$year} AND MONTH(COALESCE(completed_at, submitted_at)) = {$month}";
-                $decCond = "status = 'declined' AND YEAR(COALESCE(reviewed_at, updated_at, submitted_at)) = {$year} AND MONTH(COALESCE(reviewed_at, updated_at, submitted_at)) = {$month}";
+                $bounds = \App\Libraries\DateRangeHelper::buildPeriodBounds('month', $year, null, $month);
+                $subCond = \App\Libraries\DateRangeHelper::singleColumnRange('submitted_at', $bounds, $subBinds);
+                $resCond = "status IN ('resolved', 'closed') AND " . \App\Libraries\DateRangeHelper::coalesceRange(['completed_at', 'submitted_at'], $bounds, $resBinds);
+                $decCond = "status = 'declined' AND " . \App\Libraries\DateRangeHelper::coalesceRange(['reviewed_at', 'updated_at', 'submitted_at'], $bounds, $decBinds);
                 $mName = date('F', mktime(0, 0, 0, $month, 10));
                 $filterLabel = "{$mName} {$year}";
             } elseif ($period === 'day') {
-                $subCond = "DATE(submitted_at) = '{$targetDate}'";
-                $resCond = "status IN ('resolved', 'closed') AND DATE(COALESCE(completed_at, submitted_at)) = '{$targetDate}'";
-                $decCond = "status = 'declined' AND DATE(COALESCE(reviewed_at, updated_at, submitted_at)) = '{$targetDate}'";
+                $bounds = \App\Libraries\DateRangeHelper::buildPeriodBounds('day', null, null, null, $targetDate);
+                $subCond = \App\Libraries\DateRangeHelper::singleColumnRange('submitted_at', $bounds, $subBinds);
+                $resCond = "status IN ('resolved', 'closed') AND " . \App\Libraries\DateRangeHelper::coalesceRange(['completed_at', 'submitted_at'], $bounds, $resBinds);
+                $decCond = "status = 'declined' AND " . \App\Libraries\DateRangeHelper::coalesceRange(['reviewed_at', 'updated_at', 'submitted_at'], $bounds, $decBinds);
                 $isToday = ($targetDate === date('Y-m-d'));
                 $filterLabel = $isToday ? "Today (" . date('M j, Y') . ")" : date('F j, Y', strtotime($targetDate));
             }
 
             $filterSql = "
                 SELECT
-                    (SELECT COUNT(*) FROM tickets WHERE {$whereUnit} {$subCond}) AS f_total,
-                    (SELECT COUNT(*) FROM tickets WHERE {$whereUnit} {$resCond}) AS f_resolved,
-                    (SELECT COUNT(*) FROM tickets WHERE {$whereUnit} {$decCond}) AS f_declined
+                    (SELECT COUNT(*) FROM tickets WHERE {$unitPrefix}{$subCond}) AS f_total,
+                    (SELECT COUNT(*) FROM tickets WHERE {$unitPrefix}{$resCond}) AS f_resolved,
+                    (SELECT COUNT(*) FROM tickets WHERE {$unitPrefix}{$decCond}) AS f_declined
             ";
-            $fRow = $db->query($filterSql)->getRowArray() ?? [];
+            $fRow = $db->query($filterSql, array_merge($subBinds, $resBinds, $decBinds))->getRowArray() ?? [];
             $filteredTotal = (int)($fRow['f_total'] ?? 0);
             $filteredResolved = (int)($fRow['f_resolved'] ?? 0);
             $filteredDeclined = (int)($fRow['f_declined'] ?? 0);
         }
 
-        // Today's Real-time Daily KPIs (always returned regardless of selected filter)
-        $whereUnitForToday = $unitId !== null ? "unit_id = " . (int)$unitId . " AND " : "";
+        // Today's Real-time Daily KPIs (sargable half-open bounds instead of DATE(col) = CURDATE())
+        $unitPrefixToday = $unitId !== null ? 'unit_id = ? AND ' : '';
+        $todayBounds     = \App\Libraries\DateRangeHelper::buildPeriodBounds('day', null, null, null, date('Y-m-d'));
+        $tSubBinds = $unitId !== null ? [(int) $unitId] : [];
+        $tResBinds = $unitId !== null ? [(int) $unitId] : [];
+        $tDecBinds = $unitId !== null ? [(int) $unitId] : [];
+        $tSubCond  = \App\Libraries\DateRangeHelper::singleColumnRange('submitted_at', $todayBounds, $tSubBinds);
+        $tResCond  = \App\Libraries\DateRangeHelper::coalesceRange(['completed_at', 'submitted_at'], $todayBounds, $tResBinds);
+        $tDecCond  = \App\Libraries\DateRangeHelper::coalesceRange(['reviewed_at', 'updated_at', 'submitted_at'], $todayBounds, $tDecBinds);
         $todaySql = "
             SELECT
-                (SELECT COUNT(*) FROM tickets WHERE {$whereUnitForToday} DATE(submitted_at) = CURDATE()) AS daily_total,
-                (SELECT COUNT(*) FROM tickets WHERE {$whereUnitForToday} status IN ('resolved', 'closed') AND DATE(COALESCE(completed_at, submitted_at)) = CURDATE()) AS daily_resolved,
-                (SELECT COUNT(*) FROM tickets WHERE {$whereUnitForToday} status = 'declined' AND DATE(COALESCE(reviewed_at, updated_at, submitted_at)) = CURDATE()) AS daily_declined
+                (SELECT COUNT(*) FROM tickets WHERE {$unitPrefixToday}{$tSubCond}) AS daily_total,
+                (SELECT COUNT(*) FROM tickets WHERE {$unitPrefixToday}status IN ('resolved', 'closed') AND {$tResCond}) AS daily_resolved,
+                (SELECT COUNT(*) FROM tickets WHERE {$unitPrefixToday}status = 'declined' AND {$tDecCond}) AS daily_declined
         ";
-        $todayRow = $db->query($todaySql)->getRowArray() ?? [];
+        $todayRow = $db->query($todaySql, array_merge($tSubBinds, $tResBinds, $tDecBinds))->getRowArray() ?? [];
         $dailyTotal = (int)($todayRow['daily_total'] ?? 0);
         $dailyResolved = (int)($todayRow['daily_resolved'] ?? 0);
         $dailyDeclined = (int)($todayRow['daily_declined'] ?? 0);
@@ -468,13 +573,13 @@ class TicketModel extends Model
             ];
         }
 
-        $startDate = date('Y-m-d', strtotime('-6 days'));
+        $startDateTs = date('Y-m-d', strtotime('-6 days')) . ' 00:00:00';
         $dailySubmissions = $db->query("
             SELECT DATE(submitted_at) AS d, COUNT(*) AS count
             FROM tickets
-            WHERE {$whereUnitForToday} DATE(submitted_at) >= '{$startDate}'
+            WHERE {$unitPrefixToday}submitted_at >= ?
             GROUP BY DATE(submitted_at)
-        ")->getResultArray();
+        ", $unitId !== null ? [(int) $unitId, $startDateTs] : [$startDateTs])->getResultArray();
         foreach ($dailySubmissions as $row) {
             if (isset($recentDays[$row['d']])) {
                 $recentDays[$row['d']]['total_requests'] = (int)$row['count'];
@@ -484,10 +589,10 @@ class TicketModel extends Model
         $dailyCompletions = $db->query("
             SELECT DATE(COALESCE(completed_at, submitted_at)) AS d, COUNT(*) AS count
             FROM tickets
-            WHERE {$whereUnitForToday} status IN ('resolved', 'closed') 
-              AND DATE(COALESCE(completed_at, submitted_at)) >= '{$startDate}'
+            WHERE {$unitPrefixToday}status IN ('resolved', 'closed')
+              AND (completed_at >= ? OR (completed_at IS NULL AND submitted_at >= ?))
             GROUP BY DATE(COALESCE(completed_at, submitted_at))
-        ")->getResultArray();
+        ", $unitId !== null ? [(int) $unitId, $startDateTs, $startDateTs] : [$startDateTs, $startDateTs])->getResultArray();
         foreach ($dailyCompletions as $row) {
             if (isset($recentDays[$row['d']])) {
                 $recentDays[$row['d']]['completed_jobs'] = (int)$row['count'];
@@ -497,10 +602,10 @@ class TicketModel extends Model
         $dailyDeclines = $db->query("
             SELECT DATE(COALESCE(reviewed_at, updated_at, submitted_at)) AS d, COUNT(*) AS count
             FROM tickets
-            WHERE {$whereUnitForToday} status = 'declined' 
-              AND DATE(COALESCE(reviewed_at, updated_at, submitted_at)) >= '{$startDate}'
+            WHERE {$unitPrefixToday}status = 'declined'
+              AND (reviewed_at >= ? OR (reviewed_at IS NULL AND updated_at >= ?) OR (reviewed_at IS NULL AND updated_at IS NULL AND submitted_at >= ?))
             GROUP BY DATE(COALESCE(reviewed_at, updated_at, submitted_at))
-        ")->getResultArray();
+        ", $unitId !== null ? [(int) $unitId, $startDateTs, $startDateTs, $startDateTs] : [$startDateTs, $startDateTs, $startDateTs])->getResultArray();
         foreach ($dailyDeclines as $row) {
             if (isset($recentDays[$row['d']])) {
                 $recentDays[$row['d']]['declined'] = (int)$row['count'];
@@ -563,11 +668,11 @@ class TicketModel extends Model
         } else {
             $averages = $db->query("
                 SELECT 
-                    AVG(courtesy_rating) as avg_courtesy, 
-                    AVG(quality_rating) as avg_quality, 
-                    AVG(efficiency_rating) as avg_efficiency, 
-                    AVG(timeliness_rating) as avg_timeliness, 
-                    AVG(cleanliness_rating) as avg_cleanliness 
+                    AVG(NULLIF(courtesy_rating, 0)) as avg_courtesy, 
+                    AVG(NULLIF(quality_rating, 0)) as avg_quality, 
+                    AVG(NULLIF(efficiency_rating, 0)) as avg_efficiency, 
+                    AVG(NULLIF(timeliness_rating, 0)) as avg_timeliness, 
+                    AVG(NULLIF(cleanliness_rating, 0)) as avg_cleanliness 
                 FROM ticket_feedbacks
             ")->getRowArray();
         }
@@ -634,52 +739,72 @@ class TicketModel extends Model
         ")->getResultArray();
         $stats['approval_delay_reasons'] = $approvalDelayReasons;
 
-        // 5. Service Request Frequency
-        $freq = [];
-        $periods = [
-            'Day' => "submitted_at >= DATE_SUB(NOW(), INTERVAL 24 HOUR)",
-            'Week' => "submitted_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)",
-            'Month' => "submitted_at >= DATE_SUB(NOW(), INTERVAL 30 DAY)",
-            'Year' => "submitted_at >= DATE_SUB(NOW(), INTERVAL 1 YEAR)"
-        ];
-        
-        foreach ($periods as $periodKey => $condition) {
-            $where = $unitId 
-                ? "WHERE unit_id = " . (int)$unitId . " AND $condition AND (is_project = 0 OR is_project IS NULL)" 
-                : "WHERE $condition AND (is_project = 0 OR is_project IS NULL)";
-            $rows = $db->query("
-                SELECT COALESCE(NULLIF(service_type, ''), 'General Maintenance') AS service_type
-                FROM tickets 
-                $where
-            ")->getResultArray();
+        // 5. Service Request Frequency (single grouped query across Day/Week/Month/Year buckets)
+        $nowTs     = time();
+        $dayCut    = date('Y-m-d H:i:s', $nowTs - 86400);
+        $weekCut   = date('Y-m-d H:i:s', $nowTs - 7 * 86400);
+        $monthCut  = date('Y-m-d H:i:s', $nowTs - 30 * 86400);
+        $yearCut   = date('Y-m-d H:i:s', $nowTs - 365 * 86400);
 
-            // A ticket may bundle multiple services from the same unit
-            // (comma-separated service_type). Count each selected service
-            // as an individual service request instead of per ticket.
-            $splitCounts = [];
-            foreach ($rows as $r) {
-                $parts = explode(',', (string)($r['service_type'] ?? ''));
-                $services = [];
-                foreach ($parts as $part) {
-                    $name = trim($part);
-                    if ($name !== '') {
-                        $services[] = $name;
-                    }
-                }
-                if (empty($services)) {
-                    $services[] = 'General Maintenance';
-                }
-                foreach (array_values(array_unique($services)) as $serviceName) {
-                    $splitCounts[$serviceName] = ($splitCounts[$serviceName] ?? 0) + 1;
+        $unitCond  = $unitId ? 'unit_id = ? AND ' : '';
+        $freqBinds = [$dayCut, $weekCut, $monthCut];
+        if ($unitId) {
+            $freqBinds[] = (int) $unitId;
+        }
+        $freqBinds[] = $yearCut;
+
+        $freqRows = $db->query("
+            SELECT
+                COALESCE(NULLIF(service_type, ''), 'General Maintenance') AS service_type,
+                SUM(CASE WHEN submitted_at >= ? THEN 1 ELSE 0 END) AS day_cnt,
+                SUM(CASE WHEN submitted_at >= ? THEN 1 ELSE 0 END) AS week_cnt,
+                SUM(CASE WHEN submitted_at >= ? THEN 1 ELSE 0 END) AS month_cnt,
+                COUNT(*) AS year_cnt
+            FROM tickets
+            WHERE {$unitCond}submitted_at >= ? AND (is_project = 0 OR is_project IS NULL)
+            GROUP BY COALESCE(NULLIF(service_type, ''), 'General Maintenance')
+        ", $freqBinds)->getResultArray();
+
+        $bucketMaps = [
+            'Day'   => [],
+            'Week'  => [],
+            'Month' => [],
+            'Year'  => [],
+        ];
+
+        foreach ($freqRows as $r) {
+            $parts = explode(',', (string) ($r['service_type'] ?? ''));
+            $services = [];
+            foreach ($parts as $part) {
+                $name = trim($part);
+                if ($name !== '') {
+                    $services[] = $name;
                 }
             }
-            arsort($splitCounts);
+            if (empty($services)) {
+                $services[] = 'General Maintenance';
+            }
+            $uniqueServices = array_values(array_unique($services));
+            $dCnt = (int) ($r['day_cnt'] ?? 0);
+            $wCnt = (int) ($r['week_cnt'] ?? 0);
+            $mCnt = (int) ($r['month_cnt'] ?? 0);
+            $yCnt = (int) ($r['year_cnt'] ?? 0);
 
+            foreach ($uniqueServices as $serviceName) {
+                if ($dCnt > 0) $bucketMaps['Day'][$serviceName]   = ($bucketMaps['Day'][$serviceName] ?? 0) + $dCnt;
+                if ($wCnt > 0) $bucketMaps['Week'][$serviceName]  = ($bucketMaps['Week'][$serviceName] ?? 0) + $wCnt;
+                if ($mCnt > 0) $bucketMaps['Month'][$serviceName] = ($bucketMaps['Month'][$serviceName] ?? 0) + $mCnt;
+                if ($yCnt > 0) $bucketMaps['Year'][$serviceName]  = ($bucketMaps['Year'][$serviceName] ?? 0) + $yCnt;
+            }
+        }
+
+        $freq = [];
+        foreach ($bucketMaps as $periodKey => $splitCounts) {
+            arsort($splitCounts);
             $counts = [];
             foreach ($splitCounts as $serviceName => $c) {
                 $counts[] = ['service_type' => $serviceName, 'count' => $c];
             }
-            
             $freq[$periodKey] = $counts;
         }
         $stats['service_freq'] = $freq;

@@ -63,11 +63,9 @@ class Filters extends BaseFilters
     public array $required = [
         'before' => [
             // 'forcehttps', // Disabled for local dev — re-enable for production with SSL
-            'pagecache',  // Web Page Caching
             'cors',       // CORS — must be in $required so it runs for OPTIONS preflight (no matching route)
         ],
         'after' => [
-            'pagecache',   // Web Page Caching
             'performance', // Performance Metrics
             'toolbar',     // Debug Toolbar
             'cors',        // CORS
@@ -121,4 +119,13 @@ class Filters extends BaseFilters
      * @var array<string, array<string, list<string>>>
      */
     public array $filters = [];
+
+    public function __construct()
+    {
+        parent::__construct();
+
+        if (defined('ENVIRONMENT') && ENVIRONMENT === 'production') {
+            array_unshift($this->required['before'], 'forcehttps');
+        }
+    }
 }

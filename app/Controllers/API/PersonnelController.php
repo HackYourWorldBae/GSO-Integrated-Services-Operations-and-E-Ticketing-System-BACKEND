@@ -119,12 +119,15 @@ class PersonnelController extends BaseController
         // Check for active assignments
         $activeAssignments = $assignmentModel->getByPersonnel($personnelId);
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
         if (in_array($status, ['inactive', 'retired'], true) && !empty($activeAssignments)) {
             // Automatically unassign all active and queued tasks and return to the unit queue
             foreach ($activeAssignments as $assignment) {
                 $assignmentModel->update($assignment['id'], [
-                    'completed_at'       => date('Y-m-d H:i:s'),
-                    'reassignment_reason'=> "Staff member marked as {$status}",
+                    'completed_at'      => date('Y-m-d H:i:s'),
+                    'reassigned_reason' => "Staff member marked as {$status}",
                 ]);
 
                 $ticketModel->update($assignment['ticket_id'], [
@@ -189,7 +192,7 @@ class PersonnelController extends BaseController
                         'personnel_id'       => $targetWorkerId,
                         'is_reassigned'      => 1,
                         'reassigned_from_id' => $personnelId,
-                        'reassignment_reason'=> $leaveReason,
+                        'reassigned_reason'  => $leaveReason,
                     ]);
 
                     $ticket = $ticketModel->find($assignment['ticket_id']);
@@ -291,17 +294,33 @@ class PersonnelController extends BaseController
                     }
 
                     if ($shouldExtend) {
-                        $baseDate = !empty($ticket['extended_completion_date'])
-                            ? new \DateTime($ticket['extended_completion_date'])
-                            : (!empty($ticket['target_completion_date'])
-                                ? new \DateTime($ticket['target_completion_date'])
-                                : (!empty($assignment['implementation_date'])
-                                    ? new \DateTime($assignment['implementation_date'])
-                                    : new \DateTime()));
+                        try {
+                            $rawBase = !empty($ticket['extended_completion_date'])
+                                ? $ticket['extended_completion_date']
+                                : (!empty($ticket['target_completion_date'])
+                                    ? $ticket['target_completion_date']
+                                    : (!empty($assignment['implementation_date'])
+                                        ? $assignment['implementation_date']
+                                        : date('Y-m-d')));
+                            $baseDate = new \DateTime(substr((string) $rawBase, 0, 10));
+                        } catch (\Throwable $e) {
+                            $baseDate = new \DateTime();
+                        }
 
-                        $newTargetDate = !empty($extendedDate)
-                            ? $extendedDate
-                            : \App\Libraries\WorkCalendar::addWorkingDays($baseDate, max(1, $extensionDays))->format('Y-m-d');
+                        if (!empty($extendedDate)) {
+                            $parsedExt = \DateTime::createFromFormat('Y-m-d', $extendedDate);
+                            if ($parsedExt === false || $parsedExt->format('Y-m-d') !== $extendedDate) {
+                                $db->transRollback();
+                                return $this->errorResponse(
+                                    'Invalid extended_completion_date format. Use YYYY-MM-DD.',
+                                    ['extended_completion_date' => ['Invalid date format.']],
+                                    ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                                );
+                            }
+                            $newTargetDate = $extendedDate;
+                        } else {
+                            $newTargetDate = \App\Libraries\WorkCalendar::addWorkingDays($baseDate, max(1, $extensionDays))->format('Y-m-d');
+                        }
 
                         $totalDays = (int) ($ticket['extension_days'] ?? 0) + max(1, $extensionDays);
 
@@ -372,6 +391,12 @@ class PersonnelController extends BaseController
             'status'     => $status,
             'updated_at' => date('Y-m-d H:i:s'),
         ]);
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to update personnel status.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         return $this->successResponse("Personnel status updated to '{$status}'.", [
             'personnel_id'       => $personnelId,
@@ -471,8 +496,14 @@ class PersonnelController extends BaseController
             if (!empty($caps['has_username'])) {
                 $userData['username'] = $username;
             }
+        }
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
+        if ($userId) {
             if (!$userModel->skipValidation(true)->insert($userData)) {
+                $db->transRollback();
                 return $this->errorResponse('Failed to provision personnel login account.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
             }
         }
@@ -494,11 +525,13 @@ class PersonnelController extends BaseController
 
         // Ensure user_id column is reliably persisted
         if ($userId) {
-            try {
-                $db = \Config\Database::connect();
-                $db->table('personnel')->where('id', $personnelId)->update(['user_id' => $userId]);
-            } catch (\Throwable $ignored) {
-            }
+            $db->table('personnel')->where('id', $personnelId)->update(['user_id' => $userId]);
+        }
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to create personnel record.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         return $this->successResponse('Personnel created successfully.', [
@@ -578,39 +611,46 @@ class PersonnelController extends BaseController
             $userData['username'] = $username;
         }
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
         if (!$userModel->skipValidation(true)->insert($userData)) {
+            $db->transRollback();
             return $this->errorResponse('Failed to create account in database.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         // Direct DB update ensures user_id is persisted and all duplicate records in same unit are bound
-        $db = \Config\Database::connect();
-        try {
-            $db->table('personnel')->where('id', $personnelId)->update([
+        $db->table('personnel')->where('id', $personnelId)->update([
+            'user_id'    => $userId,
+            'updated_at' => date('Y-m-d H:i:s'),
+        ]);
+        $db->table('personnel')
+            ->where('unit_id', (int)$worker['unit_id'])
+            ->where('name', $worker['name'])
+            ->groupStart()
+                ->where('user_id IS NULL')
+                ->orWhere('user_id', '')
+            ->groupEnd()
+            ->update([
                 'user_id'    => $userId,
                 'updated_at' => date('Y-m-d H:i:s'),
             ]);
-            $db->table('personnel')
-                ->where('unit_id', (int)$worker['unit_id'])
-                ->where('name', $worker['name'])
-                ->groupStart()
-                    ->where('user_id IS NULL')
-                    ->orWhere('user_id', '')
-                ->groupEnd()
-                ->update([
-                    'user_id'    => $userId,
-                    'updated_at' => date('Y-m-d H:i:s'),
-                ]);
-            // Re-point any ticket assignments stored under this userId to personnelId
-            $db->table('ticket_assignments')
-                ->where('personnel_id', $userId)
-                ->update(['personnel_id' => $personnelId]);
-        } catch (\Throwable $ignored) {
+        // Re-point any ticket assignments stored under this userId to personnelId
+        $db->table('ticket_assignments')
+            ->where('personnel_id', $userId)
+            ->update(['personnel_id' => $personnelId]);
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to link personnel portal account in database.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         return $this->successResponse('Personnel portal account created successfully.', [
             'personnel_id' => $personnelId,
             'user_id'      => $userId,
-            'email'        => $email,
+            'email'        => $username,
+            'username'     => $username,
         ], ResponseInterface::HTTP_CREATED);
     }
 
@@ -627,170 +667,57 @@ class PersonnelController extends BaseController
             $currentRole   = $this->currentUserRole();
             $db            = \Config\Database::connect();
 
-            $personnel = null;
-            $targetPersonnelId = sanitize_string($this->request->getGet('personnel_id') ?? '');
+            $personnel             = null;
+            $targetPersonnelId     = sanitize_string($this->request->getGet('personnel_id') ?? '');
             $candidatePersonnelIds = [];
-            $allMatchedPersonnel   = [];
+            $user                  = null;
 
-            // 1. If an explicit personnel_id query param is passed by an administrator / director previewing
-            if (!empty($targetPersonnelId) && in_array($currentRole, ['admin', 'director', 'superadmin', 'staff'], true)) {
+            // 1. Explicit personnel_id query param — strictly restricted to admin/director/superadmin with unit scoping
+            if (!empty($targetPersonnelId)) {
+                if (!in_array($currentRole, ['admin', 'director', 'superadmin'], true)) {
+                    return $this->forbiddenResponse('You do not have permission to view another personnel member\'s dashboard.');
+                }
+
                 $personnel = $db->table('personnel')
-                    ->where('id', $targetPersonnelId)
-                    ->orWhere('user_id', $targetPersonnelId)
+                    ->groupStart()
+                        ->where('id', $targetPersonnelId)
+                        ->orWhere('user_id', $targetPersonnelId)
+                    ->groupEnd()
                     ->get()->getRowArray();
 
                 if (!$personnel) {
-                    // Check if target is a user_id from users table
-                    $targetUser = $db->table('users')->where('id', $targetPersonnelId)->get()->getRowArray();
-                    if ($targetUser) {
-                        $targetFullName = trim("{$targetUser['first_name']} {$targetUser['last_name']}");
-                        $personnel = $db->table('personnel')
-                            ->groupStart()
-                                ->where('user_id', $targetPersonnelId)
-                                ->orWhere('name', $targetFullName)
-                                ->orWhere("REPLACE(LOWER(name), ' ', '') = REPLACE(LOWER(" . $db->escape($targetFullName) . "), ' ', '')", null, false)
-                            ->groupEnd()
-                            ->get()->getRowArray();
-                    }
+                    return $this->notFoundResponse('Personnel profile');
                 }
 
+                if ($forbidden = $this->assertUnitAccess((int) ($personnel['unit_id'] ?? 0))) {
+                    return $forbidden;
+                }
+
+                $candidatePersonnelIds[] = $personnel['id'];
+                if (!empty($personnel['user_id'])) {
+                    $candidatePersonnelIds[] = $personnel['user_id'];
+                }
+            }
+
+            // 2. Direct relational lookup for the authenticated user (NO fuzzy name matching or DB mutations)
+            if (!$personnel && !empty($currentUserId)) {
+                $user      = $db->table('users')->where('id', $currentUserId)->get()->getRowArray();
+                $personnel = $db->table('personnel')->where('user_id', $currentUserId)->get()->getRowArray();
+
                 if ($personnel) {
-                    $allMatchedPersonnel[$personnel['id']] = $personnel;
                     $candidatePersonnelIds[] = $personnel['id'];
                     if (!empty($personnel['user_id'])) {
                         $candidatePersonnelIds[] = $personnel['user_id'];
                     }
-                    $candidatePersonnelIds[] = $targetPersonnelId;
                 }
             }
 
-            // 2. Direct relational lookup & comprehensive fuzzy matching for the authenticated user
-            if (!$personnel && !empty($currentUserId)) {
-                $user = $db->table('users')->where('id', $currentUserId)->get()->getRowArray();
-
-                // 2a. Match all personnel rows directly bound to this user_id
-                $directRows = $db->table('personnel')->where('user_id', $currentUserId)->get()->getResultArray();
-                foreach ($directRows as $pRow) {
-                    $allMatchedPersonnel[$pRow['id']] = $pRow;
-                    $candidatePersonnelIds[] = $pRow['id'];
-                }
-
-                // 2b. Name-based and component matching to discover unlinked or duplicate records
-                if ($user) {
-                    $firstName   = trim((string)($user['first_name'] ?? ''));
-                    $lastName    = trim((string)($user['last_name'] ?? ''));
-                    $fullName    = trim("{$firstName} {$lastName}");
-                    $userUnitId  = !empty($user['unit_id']) ? (int)$user['unit_id'] : null;
-
-                    if (!empty($fullName)) {
-                        // Exact full name match
-                        $nameMatches = $db->table('personnel')
-                            ->where('name', $fullName)
-                            ->get()->getResultArray();
-                        foreach ($nameMatches as $pRow) {
-                            $allMatchedPersonnel[$pRow['id']] = $pRow;
-                            $candidatePersonnelIds[] = $pRow['id'];
-                        }
-
-                        // Normalized whitespace & lowercased match (e.g. "Juan  Dela Cruz" vs "Juan Dela Cruz")
-                        $normMatches = $db->table('personnel')
-                            ->where("REPLACE(LOWER(name), ' ', '') = REPLACE(LOWER(" . $db->escape($fullName) . "), ' ', '')", null, false)
-                            ->get()->getResultArray();
-                        foreach ($normMatches as $pRow) {
-                            $allMatchedPersonnel[$pRow['id']] = $pRow;
-                            $candidatePersonnelIds[] = $pRow['id'];
-                        }
-                    }
-
-                    // Component matching (handles middle initials / suffixes / titles like 'Juan M. Dela Cruz' or 'Engr. Juan Dela Cruz')
-                    if (!empty($firstName) && !empty($lastName) && mb_strlen($firstName) >= 2 && mb_strlen($lastName) >= 2) {
-                        $builder = $db->table('personnel');
-                        $builder->like('name', $firstName);
-                        $builder->like('name', $lastName);
-                        $compMatches = $builder->get()->getResultArray();
-                        foreach ($compMatches as $pRow) {
-                            $allMatchedPersonnel[$pRow['id']] = $pRow;
-                            $candidatePersonnelIds[] = $pRow['id'];
-                        }
-                    }
-                }
-
-                // Always include the user's own UUID as a candidate ID (in case assignments used user_id)
-                $candidatePersonnelIds[] = $currentUserId;
-                $candidatePersonnelIds = array_values(array_unique(array_filter($candidatePersonnelIds)));
-
-                // 2c. Auto-heal: Ensure all matched personnel rows are bound to this user_id
-                foreach ($allMatchedPersonnel as $pId => $pRow) {
-                    if (empty($pRow['user_id']) || $pRow['user_id'] !== $currentUserId) {
-                        try {
-                            $db->table('personnel')->where('id', $pId)->update([
-                                'user_id'    => $currentUserId,
-                                'updated_at' => date('Y-m-d H:i:s'),
-                            ]);
-                            $allMatchedPersonnel[$pId]['user_id'] = $currentUserId;
-                        } catch (\Throwable $ignored) {
-                        }
-                    }
-                }
-
-                // If user has no unit_id, sync it from the first matched personnel profile
-                if ($user && empty($user['unit_id']) && !empty($allMatchedPersonnel)) {
-                    $firstMatched = reset($allMatchedPersonnel);
-                    if (!empty($firstMatched['unit_id'])) {
-                        try {
-                            $db->table('users')->where('id', $currentUserId)->update([
-                                'unit_id' => (int) $firstMatched['unit_id'],
-                            ]);
-                        } catch (\Throwable $ignored) {
-                        }
-                    }
-                }
-
-                // 2d. Choose the canonical primary personnel record
-                if (!empty($allMatchedPersonnel)) {
-                    // If any matched personnel has existing assignments, prioritize it as the primary profile
-                    $assignedPIds = $db->table('ticket_assignments')
-                        ->select('personnel_id')
-                        ->whereIn('personnel_id', array_keys($allMatchedPersonnel))
-                        ->get()->getResultArray();
-                    $assignedPIdSet = array_column($assignedPIds, 'personnel_id');
-
-                    foreach ($allMatchedPersonnel as $pId => $pRow) {
-                        if (in_array($pId, $assignedPIdSet, true)) {
-                            $personnel = $pRow;
-                            break;
-                        }
-                    }
-                    if (!$personnel) {
-                        $personnel = reset($allMatchedPersonnel);
-                    }
-                }
-
-                // 2e. Auto-create personnel roster profile if user is a worker and no roster record existed
-                if (!$personnel && !empty($user) && in_array($user['role'], ['worker', 'personnel', 'employee', 'staff'], true)) {
-                    $newPid = generate_uuid();
-                    $unitId = !empty($user['unit_id']) ? (int) $user['unit_id'] : 1;
-                    $insertPersonnel = [
-                        'id'        => $newPid,
-                        'user_id'   => $currentUserId,
-                        'unit_id'   => $unitId,
-                        'name'      => !empty($fullName) ? $fullName : 'Responding Personnel',
-                        'specialty' => 'General Maintenance',
-                        'status'    => 'available',
-                    ];
-                    try {
-                        $db->table('personnel')->insert($insertPersonnel);
-                        $personnel = $insertPersonnel;
-                        $candidatePersonnelIds[] = $newPid;
-                        $candidatePersonnelIds = array_values(array_unique(array_filter($candidatePersonnelIds)));
-                    } catch (\Throwable $ignored) {
-                    }
-                }
-            }
-
-            // 3. Fallback for privileged preview accounts (Admin/Director/Superadmin) who didn't supply ?personnel_id
+            // 3. Read-only fallback for privileged preview accounts (Admin/Director/Superadmin) who didn't supply ?personnel_id
             if (!$personnel && in_array($currentRole, ['admin', 'director', 'superadmin'], true)) {
                 $unitId = $this->currentUserUnitId();
+                if ($currentRole === 'admin' && !$unitId) {
+                    return $this->forbiddenResponse('Unit admin has no assigned unit.');
+                }
                 $personnel = $unitId
                     ? $db->table('personnel')->where('unit_id', $unitId)->get()->getRowArray()
                     : $db->table('personnel')->get()->getRowArray();
@@ -830,21 +757,68 @@ class PersonnelController extends BaseController
                 }
             }
 
-            // Self-heal ticket_assignments: Unify any assignments stored under user_id or duplicate personnel IDs
-            if (count($candidatePersonnelIds) > 1 && !empty($personnel['id'])) {
-                $secondaryIds = array_values(array_diff($candidatePersonnelIds, [$personnel['id']]));
-                if (!empty($secondaryIds)) {
-                    try {
-                        $db->table('ticket_assignments')
-                            ->whereIn('personnel_id', $secondaryIds)
-                            ->update(['personnel_id' => $personnel['id']]);
-                    } catch (\Throwable $ignored) {
-                    }
+            // 4. Compute accurate active/completed counts in SQL and paginate with SQL ordering
+            $statusFilter = strtolower(trim((string) ($this->request->getGet('status') ?? 'all')));
+            if (!in_array($statusFilter, ['all', 'active', 'completed'], true)) {
+                $statusFilter = 'all';
+            }
+            $searchFilter = trim((string) ($this->request->getGet('search') ?? ''));
+            $page         = max(1, (int) ($this->request->getGet('page') ?? 1));
+            $perPage      = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 200)));
+            $offset       = ($page - 1) * $perPage;
+
+            $isCompletedExpr = "(ta.completed_at IS NOT NULL AND ta.completed_at != '0000-00-00 00:00:00')";
+
+            $countRows = $db->table('ticket_assignments ta')
+                ->select("CASE WHEN {$isCompletedExpr} THEN 1 ELSE 0 END AS is_done, COUNT(*) AS cnt", false)
+                ->whereIn('ta.personnel_id', $candidatePersonnelIds)
+                ->groupBy("CASE WHEN {$isCompletedExpr} THEN 1 ELSE 0 END", false)
+                ->get()
+                ->getResultArray();
+
+            $activeCount    = 0;
+            $completedCount = 0;
+            foreach ($countRows as $cr) {
+                if ((int) ($cr['is_done'] ?? 0) === 1) {
+                    $completedCount += (int) ($cr['cnt'] ?? 0);
+                } else {
+                    $activeCount += (int) ($cr['cnt'] ?? 0);
                 }
             }
+            $totalAllCount = $activeCount + $completedCount;
 
-            // 4. Comprehensive relational query: Fetch all assignments matching ANY candidate ID for this worker
-            $rawAssignments = $db->table('ticket_assignments ta')
+            $buildAssignmentsQuery = static function () use ($db, $candidatePersonnelIds, $statusFilter, $searchFilter, $isCompletedExpr) {
+                $b = $db->table('ticket_assignments ta')
+                    ->join('tickets t', 't.id = ta.ticket_id', 'left')
+                    ->join('units u', 'u.id = t.unit_id', 'left')
+                    ->join('users req', 'req.id = t.user_id', 'left')
+                    ->whereIn('ta.personnel_id', $candidatePersonnelIds);
+
+                if ($statusFilter === 'active') {
+                    $b->where("NOT {$isCompletedExpr}", null, false);
+                } elseif ($statusFilter === 'completed') {
+                    $b->where($isCompletedExpr, null, false);
+                }
+
+                if ($searchFilter !== '') {
+                    $b->groupStart()
+                        ->like('ta.ticket_id', $searchFilter)
+                        ->orLike('t.service_type', $searchFilter)
+                        ->orLike('t.description', $searchFilter)
+                        ->orLike('t.location', $searchFilter)
+                        ->orLike('t.office_room', $searchFilter)
+                        ->orLike('t.project_title', $searchFilter)
+                    ->groupEnd();
+                }
+
+                return $b;
+            };
+
+            $filteredTotal = ($statusFilter === 'all' && $searchFilter === '')
+                ? $totalAllCount
+                : (int) $buildAssignmentsQuery()->countAllResults();
+
+            $rawAssignments = $buildAssignmentsQuery()
                 ->select('
                     ta.id as assignment_id,
                     ta.ticket_id,
@@ -875,39 +849,11 @@ class PersonnelController extends BaseController
                     req.last_name as requestor_last_name,
                     req.contact_number as requestor_contact
                 ')
-                ->join('tickets t', 't.id = ta.ticket_id', 'left')
-                ->join('units u', 'u.id = t.unit_id', 'left')
-                ->join('users req', 'req.id = t.user_id', 'left')
-                ->groupStart()
-                    ->whereIn('ta.personnel_id', $candidatePersonnelIds)
-                ->groupEnd()
+                ->orderBy("CASE WHEN {$isCompletedExpr} THEN 1 ELSE 0 END", 'ASC', false)
+                ->orderBy('ta.is_emergency', 'DESC')
                 ->orderBy('ta.assigned_at', 'DESC')
+                ->limit($perPage, $offset)
                 ->get()->getResultArray();
-
-            // Safe in-memory sorting: Incomplete/active first, emergency first, then newest assigned_at
-            usort($rawAssignments, function ($a, $b) {
-                $aRawCompleted = $a['completed_at'] ?? null;
-                $bRawCompleted = $b['completed_at'] ?? null;
-                $aCompleted = !empty($aRawCompleted) && $aRawCompleted !== '0000-00-00 00:00:00' && !str_starts_with((string)$aRawCompleted, '0000-00-00');
-                $bCompleted = !empty($bRawCompleted) && $bRawCompleted !== '0000-00-00 00:00:00' && !str_starts_with((string)$bRawCompleted, '0000-00-00');
-
-                // Incomplete jobs come before completed jobs
-                if ($aCompleted !== $bCompleted) {
-                    return $aCompleted ? 1 : -1;
-                }
-
-                // For active jobs, emergency comes first
-                if (!$aCompleted) {
-                    $aEmerg = !empty($a['is_emergency']) ? 1 : 0;
-                    $bEmerg = !empty($b['is_emergency']) ? 1 : 0;
-                    if ($aEmerg !== $bEmerg) {
-                        return $bEmerg <=> $aEmerg;
-                    }
-                }
-
-                // Then newest assigned_at first
-                return strcmp((string)($b['assigned_at'] ?? ''), (string)($a['assigned_at'] ?? ''));
-            });
 
             $ticketIds = array_values(array_unique(array_filter(array_column($rawAssignments, 'ticket_id'))));
             $teamMembersByTicket = [];
@@ -958,20 +904,12 @@ class PersonnelController extends BaseController
             }
 
             $formattedAssignments = [];
-            $activeCount    = 0;
-            $completedCount = 0;
 
             foreach ($rawAssignments as $a) {
                 $rawCompleted = $a['completed_at'] ?? null;
                 $isCompleted  = !empty($rawCompleted)
                     && $rawCompleted !== '0000-00-00 00:00:00'
                     && !str_starts_with((string)$rawCompleted, '0000-00-00');
-
-                if ($isCompleted) {
-                    $completedCount++;
-                } else {
-                    $activeCount++;
-                }
 
                 $reqParts = array_filter([$a['requestor_first_name'] ?? '', $a['requestor_last_name'] ?? '']);
                 $requestorName = !empty($reqParts) ? implode(' ', $reqParts) : 'BSU Client';
@@ -1022,11 +960,15 @@ class PersonnelController extends BaseController
                 'assignments'     => $formattedAssignments,
                 'active_count'    => $activeCount,
                 'completed_count' => $completedCount,
-                'total_count'     => count($formattedAssignments),
+                'total_count'     => $totalAllCount,
+                'filtered_total'  => $filteredTotal,
+                'page'            => $page,
+                'per_page'        => $perPage,
+                'total_pages'     => max(1, (int) ceil($filteredTotal / $perPage)),
             ]);
         } catch (\Throwable $e) {
             log_message('error', 'myDashboard error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
-            return $this->errorResponse('Failed to load personnel dashboard: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Failed to load personnel dashboard.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -1234,15 +1176,23 @@ class PersonnelController extends BaseController
             return $this->errorResponse('No valid fields provided to update.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
         $this->categoryModel->update((int) $categoryId, $updateData);
 
         // Cascade update to personnel if name was changed
         if (isset($updateData['name']) && $updateData['name'] !== $category['name']) {
-            $db = \Config\Database::connect();
             $db->table('personnel')
                 ->where('unit_id', $category['unit_id'])
                 ->where('specialty', $category['name'])
                 ->update(['specialty' => $updateData['name']]);
+        }
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to update personnel category.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         $fresh = $this->categoryModel->find((int) $categoryId);

@@ -64,6 +64,23 @@ class DirectorController extends BaseController
         $targetDate = ($dateRaw && preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateRaw)) ? $dateRaw : date('Y-m-d');
 
         $unitFilter = strtoupper((string)($this->request->getGet('unit') ?? 'ALL'));
+        $includeMatItemsRaw = $this->request->getGet('include_material_items');
+        $includeMaterialItems = ($includeMatItemsRaw === null || $includeMatItemsRaw === '' || !in_array(strtolower((string) $includeMatItemsRaw), ['0', 'false', 'no'], true));
+
+        $periodBounds = \App\Libraries\DateRangeHelper::buildPeriodBounds($period, $year, $quarter, $month, $targetDate);
+
+        // Short-TTL response cache keyed by all query filters
+        $cacheKey = 'director_analytics_' . md5(json_encode([
+            $period, $year, $quarter, $month, $targetDate, $unitFilter, $includeMaterialItems ? 1 : 0,
+        ]));
+        try {
+            $cachedPayload = cache()->get($cacheKey);
+            if (is_array($cachedPayload) && isset($cachedPayload['summary'], $cachedPayload['units'])) {
+                return $this->successResponse('Executive analytics retrieved.', $cachedPayload);
+            }
+        } catch (\Throwable $e) {
+            // Fall through to DB
+        }
 
         $filters = [
             'period'  => $period,
@@ -181,41 +198,34 @@ class DirectorController extends BaseController
         // 3. Service Categories Breakdown for the Period (Overall & Per Sub-Unit)
         $dateConds = [];
         $dateParams = [];
-        if ($period === 'year') {
-            $dateConds[] = "YEAR(t.submitted_at) = ?";
-            $dateParams[] = $year;
-        } elseif ($period === 'quarter') {
-            $dateConds[] = "YEAR(t.submitted_at) = ? AND QUARTER(t.submitted_at) = ?";
-            $dateParams[] = $year;
-            $dateParams[] = $quarter;
-        } elseif ($period === 'month') {
-            $dateConds[] = "YEAR(t.submitted_at) = ? AND MONTH(t.submitted_at) = ?";
-            $dateParams[] = $year;
-            $dateParams[] = $month;
-        } elseif ($period === 'day') {
-            $dateConds[] = "DATE(t.submitted_at) = ?";
-            $dateParams[] = $targetDate;
+        if ($periodBounds !== null) {
+            $dateConds[] = \App\Libraries\DateRangeHelper::singleColumnRange('t.submitted_at', $periodBounds, $dateParams);
         }
         $whereSql = !empty($dateConds) ? "WHERE " . implode(" AND ", $dateConds) : "";
 
         // A ticket may bundle multiple services from the same unit
         // (stored as a comma-separated service_type, e.g. "Carpentry, Electrical").
-        // Analytics must count each selected service as an individual
-        // service request per unit instead of counting the ticket once.
+        // Group in SQL first so we only transfer distinct (unit, service_type) combos.
         $ticketServiceRows = $db->query("
             SELECT
                 u.code AS unit_code,
                 u.name AS unit_name,
-                COALESCE(NULLIF(t.service_type, ''), 'General Maintenance') AS service_type
+                COALESCE(NULLIF(t.service_type, ''), 'General Maintenance') AS service_type,
+                COUNT(*) AS cnt
             FROM tickets t
             JOIN units u ON u.id = t.unit_id
             {$whereSql}
+            GROUP BY u.code, u.name, COALESCE(NULLIF(t.service_type, ''), 'General Maintenance')
         ", $dateParams)->getResultArray();
 
-        // Aggregate individual services: split comma-separated bundles.
+        // Aggregate individual services: split comma-separated bundles multiplied by combo count.
         $serviceCounts = []; // "UNIT||Service Name" => ['unit_code'=>..,'unit_name'=>..,'name'=>..,'count'=>..]
         foreach ($ticketServiceRows as $tRow) {
             $uCode = strtoupper((string)($tRow['unit_code'] ?? 'FGMU'));
+            $comboCount = max(0, (int) ($tRow['cnt'] ?? 0));
+            if ($comboCount === 0) {
+                continue;
+            }
             $rawServices = explode(',', (string)($tRow['service_type'] ?? ''));
             $split = [];
             foreach ($rawServices as $part) {
@@ -239,7 +249,7 @@ class DirectorController extends BaseController
                         'count'     => 0,
                     ];
                 }
-                $serviceCounts[$key]['count']++;
+                $serviceCounts[$key]['count'] += $comboCount;
             }
         }
 
@@ -307,20 +317,8 @@ class DirectorController extends BaseController
         // 4. Completion SLA Health for the Period
         $healthConds = [];
         $healthParams = [];
-        if ($period === 'year') {
-            $healthConds[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $healthParams[] = $year;
-        } elseif ($period === 'quarter') {
-            $healthConds[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ? AND QUARTER(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $healthParams[] = $year;
-            $healthParams[] = $quarter;
-        } elseif ($period === 'month') {
-            $healthConds[] = "YEAR(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ? AND MONTH(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $healthParams[] = $year;
-            $healthParams[] = $month;
-        } elseif ($period === 'day') {
-            $healthConds[] = "DATE(COALESCE(tf.created_at, t.completed_at, t.submitted_at)) = ?";
-            $healthParams[] = $targetDate;
+        if ($periodBounds !== null) {
+            $healthConds[] = \App\Libraries\DateRangeHelper::coalesceRange(['tf.created_at', 't.completed_at', 't.submitted_at'], $periodBounds, $healthParams);
         }
         $healthWhereSql = !empty($healthConds) ? "WHERE " . implode(" AND ", $healthConds) : "";
 
@@ -459,20 +457,8 @@ class DirectorController extends BaseController
         // 5.5. Approval Delay Reasons (executive level)
         $appDelayConds = ["t.approval_delay_reason IS NOT NULL", "TRIM(t.approval_delay_reason) != ''"];
         $appDelayParams = [];
-        if ($period === 'year') {
-            $appDelayConds[] = "YEAR(COALESCE(t.approval_delayed_at, t.submitted_at)) = ?";
-            $appDelayParams[] = $year;
-        } elseif ($period === 'quarter') {
-            $appDelayConds[] = "YEAR(COALESCE(t.approval_delayed_at, t.submitted_at)) = ? AND QUARTER(COALESCE(t.approval_delayed_at, t.submitted_at)) = ?";
-            $appDelayParams[] = $year;
-            $appDelayParams[] = $quarter;
-        } elseif ($period === 'month') {
-            $appDelayConds[] = "YEAR(COALESCE(t.approval_delayed_at, t.submitted_at)) = ? AND MONTH(COALESCE(t.approval_delayed_at, t.submitted_at)) = ?";
-            $appDelayParams[] = $year;
-            $appDelayParams[] = $month;
-        } elseif ($period === 'day') {
-            $appDelayConds[] = "DATE(COALESCE(t.approval_delayed_at, t.submitted_at)) = ?";
-            $appDelayParams[] = $targetDate;
+        if ($periodBounds !== null) {
+            $appDelayConds[] = \App\Libraries\DateRangeHelper::coalesceRange(['t.approval_delayed_at', 't.submitted_at'], $periodBounds, $appDelayParams);
         }
         if ($unitFilter !== 'ALL' && isset(self::UNIT_MAP[$unitFilter])) {
             $appDelayConds[] = "t.unit_id = ?";
@@ -496,6 +482,9 @@ class DirectorController extends BaseController
 
         // 6. Annual Trend (tickets per unit per month for the selected year)
         $trendYear = $year ?: $currentYear;
+        $trendBounds = \App\Libraries\DateRangeHelper::buildPeriodBounds('year', $trendYear);
+        $trendParams = [];
+        $trendDateSql = \App\Libraries\DateRangeHelper::singleColumnRange('t.submitted_at', $trendBounds, $trendParams);
         $trend = $db->query("
             SELECT
                 u.code AS unit_code,
@@ -503,29 +492,17 @@ class DirectorController extends BaseController
                 COUNT(*) AS ticket_count
             FROM tickets t
             JOIN units u ON u.id = t.unit_id
-            WHERE YEAR(t.submitted_at) = ?
+            WHERE {$trendDateSql}
             GROUP BY t.unit_id, u.code, MONTH(t.submitted_at)
             ORDER BY t.unit_id, MONTH(t.submitted_at)
-        ", [$trendYear])->getResultArray();
+        ", $trendParams)->getResultArray();
 
         // 7. Materials Consumption & Cost Summary
         $matConds = [];
         $matParams = [];
 
-        if ($period === 'year') {
-            $matConds[] = "YEAR(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ?";
-            $matParams[] = $year;
-        } elseif ($period === 'quarter') {
-            $matConds[] = "YEAR(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ? AND QUARTER(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ?";
-            $matParams[] = $year;
-            $matParams[] = $quarter;
-        } elseif ($period === 'month') {
-            $matConds[] = "YEAR(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ? AND MONTH(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ?";
-            $matParams[] = $year;
-            $matParams[] = $month;
-        } elseif ($period === 'day') {
-            $matConds[] = "DATE(COALESCE(tm.created_at, t.completed_at, t.submitted_at)) = ?";
-            $matParams[] = $targetDate;
+        if ($periodBounds !== null) {
+            $matConds[] = \App\Libraries\DateRangeHelper::coalesceRange(['tm.created_at', 't.completed_at', 't.submitted_at'], $periodBounds, $matParams);
         }
 
         if ($unitFilter !== 'ALL' && isset(self::UNIT_MAP[$unitFilter])) {
@@ -535,34 +512,9 @@ class DirectorController extends BaseController
 
         $matWhereSql = !empty($matConds) ? "WHERE " . implode(" AND ", $matConds) : "";
 
-        $materialRows = $db->query("
-            SELECT
-                tm.id,
-                tm.material_name,
-                tm.quantity,
-                COALESCE(NULLIF(TRIM(tm.unit_measurement), ''), 'pcs') AS unit_measurement,
-                tm.unit_price,
-                CASE 
-                    WHEN tm.total_price > 0 THEN tm.total_price 
-                    ELSE (tm.quantity * tm.unit_price) 
-                END AS total_price,
-                tm.created_at,
-                COALESCE(tm.ticket_id, ta.ticket_id) AS ticket_id,
-                t.title AS ticket_title,
-                t.service_type,
-                t.unit_id,
-                u.code AS unit_code,
-                u.name AS unit_name
-            FROM ticket_materials tm
-            LEFT JOIN ticket_assignments ta ON ta.id = tm.assignment_id
-            JOIN tickets t ON t.id = COALESCE(tm.ticket_id, ta.ticket_id)
-            JOIN units u ON u.id = t.unit_id
-            {$matWhereSql}
-            ORDER BY tm.created_at DESC, tm.id DESC
-        ", $matParams)->getResultArray();
-
         $totalMaterialsWorth = 0.0;
         $totalMaterialsQuantity = 0.0;
+        $totalMaterialsRecords = 0;
         $unitMaterialsWorth = [
             'FGMU' => 0.0,
             'LEAU' => 0.0,
@@ -575,40 +527,100 @@ class DirectorController extends BaseController
         ];
         $materialsItems = [];
 
-        foreach ($materialRows as $mRow) {
-            $qty   = (float) ($mRow['quantity'] ?? 1);
-            $price = (float) ($mRow['unit_price'] ?? 0);
-            $tot   = (float) ($mRow['total_price'] ?? ($qty * $price));
-            $uCode = strtoupper((string) ($mRow['unit_code'] ?? 'FGMU'));
+        if (!$includeMaterialItems) {
+            // Fast SQL-only summary aggregation (omits raw itemized ledger array)
+            $aggRows = $db->query("
+                SELECT
+                    u.code AS unit_code,
+                    COUNT(*) AS record_count,
+                    SUM(COALESCE(tm.quantity, 1)) AS total_qty,
+                    SUM(CASE WHEN tm.total_price > 0 THEN tm.total_price ELSE (COALESCE(tm.quantity, 1) * COALESCE(tm.unit_price, 0)) END) AS total_worth
+                FROM ticket_materials tm
+                LEFT JOIN ticket_assignments ta ON ta.id = tm.assignment_id
+                JOIN tickets t ON t.id = COALESCE(tm.ticket_id, ta.ticket_id)
+                JOIN units u ON u.id = t.unit_id
+                {$matWhereSql}
+                GROUP BY u.code
+            ", $matParams)->getResultArray();
 
-            $totalMaterialsWorth += $tot;
-            $totalMaterialsQuantity += $qty;
+            foreach ($aggRows as $aRow) {
+                $uCode = strtoupper((string) ($aRow['unit_code'] ?? 'FGMU'));
+                $cnt = (int) ($aRow['record_count'] ?? 0);
+                $qty = (float) ($aRow['total_qty'] ?? 0);
+                $worth = (float) ($aRow['total_worth'] ?? 0);
 
-            if (isset($unitMaterialsWorth[$uCode])) {
-                $unitMaterialsWorth[$uCode] += $tot;
-                $unitMaterialsCount[$uCode]++;
+                $totalMaterialsRecords += $cnt;
+                $totalMaterialsQuantity += $qty;
+                $totalMaterialsWorth += $worth;
+
+                if (isset($unitMaterialsWorth[$uCode])) {
+                    $unitMaterialsWorth[$uCode] += $worth;
+                    $unitMaterialsCount[$uCode] += $cnt;
+                }
             }
+        } else {
+            $materialRows = $db->query("
+                SELECT
+                    tm.id,
+                    tm.material_name,
+                    tm.quantity,
+                    COALESCE(NULLIF(TRIM(tm.unit_measurement), ''), 'pcs') AS unit_measurement,
+                    tm.unit_price,
+                    CASE 
+                        WHEN tm.total_price > 0 THEN tm.total_price 
+                        ELSE (tm.quantity * tm.unit_price) 
+                    END AS total_price,
+                    tm.created_at,
+                    COALESCE(tm.ticket_id, ta.ticket_id) AS ticket_id,
+                    t.title AS ticket_title,
+                    t.service_type,
+                    t.unit_id,
+                    u.code AS unit_code,
+                    u.name AS unit_name
+                FROM ticket_materials tm
+                LEFT JOIN ticket_assignments ta ON ta.id = tm.assignment_id
+                JOIN tickets t ON t.id = COALESCE(tm.ticket_id, ta.ticket_id)
+                JOIN units u ON u.id = t.unit_id
+                {$matWhereSql}
+                ORDER BY tm.created_at DESC, tm.id DESC
+            ", $matParams)->getResultArray();
 
-            $materialsItems[] = [
-                'id'               => (int) $mRow['id'],
-                'material_name'    => $mRow['material_name'],
-                'quantity'         => $qty,
-                'unit_measurement' => $mRow['unit_measurement'],
-                'unit_price'       => $price,
-                'total_price'      => $tot,
-                'ticket_id'        => $mRow['ticket_id'],
-                'ticket_title'     => $mRow['service_type'] ?: ($mRow['ticket_title'] ?: 'General Maintenance'),
-                'service_type'     => $mRow['service_type'] ?: ($mRow['ticket_title'] ?: 'General Maintenance'),
-                'job_particulars'  => $mRow['ticket_title'] ?: '',
-                'unit_code'        => $uCode,
-                'created_at'       => $mRow['created_at'],
-            ];
+            foreach ($materialRows as $mRow) {
+                $qty   = (float) ($mRow['quantity'] ?? 1);
+                $price = (float) ($mRow['unit_price'] ?? 0);
+                $tot   = (float) ($mRow['total_price'] ?? ($qty * $price));
+                $uCode = strtoupper((string) ($mRow['unit_code'] ?? 'FGMU'));
+
+                $totalMaterialsWorth += $tot;
+                $totalMaterialsQuantity += $qty;
+                $totalMaterialsRecords++;
+
+                if (isset($unitMaterialsWorth[$uCode])) {
+                    $unitMaterialsWorth[$uCode] += $tot;
+                    $unitMaterialsCount[$uCode]++;
+                }
+
+                $materialsItems[] = [
+                    'id'               => (int) $mRow['id'],
+                    'material_name'    => $mRow['material_name'],
+                    'quantity'         => $qty,
+                    'unit_measurement' => $mRow['unit_measurement'],
+                    'unit_price'       => $price,
+                    'total_price'      => $tot,
+                    'ticket_id'        => $mRow['ticket_id'],
+                    'ticket_title'     => $mRow['service_type'] ?: ($mRow['ticket_title'] ?: 'General Maintenance'),
+                    'service_type'     => $mRow['service_type'] ?: ($mRow['ticket_title'] ?: 'General Maintenance'),
+                    'job_particulars'  => $mRow['ticket_title'] ?: '',
+                    'unit_code'        => $uCode,
+                    'created_at'       => $mRow['created_at'],
+                ];
+            }
         }
 
         $materialsSummary = [
             'total_worth'      => round($totalMaterialsWorth, 2),
             'total_quantity'   => round($totalMaterialsQuantity, 2),
-            'total_records'    => count($materialsItems),
+            'total_records'    => $totalMaterialsRecords,
             'by_unit'          => [
                 'FGMU' => [
                     'total_worth' => round($unitMaterialsWorth['FGMU'], 2),
@@ -633,7 +645,7 @@ class DirectorController extends BaseController
             $directorName = "Office of the Director, General Services Office";
         }
 
-        return $this->successResponse('Executive analytics retrieved.', [
+        $responsePayload = [
             'filter' => [
                 'period'       => $period,
                 'year'         => $year,
@@ -682,7 +694,15 @@ class DirectorController extends BaseController
             'director_name'       => $directorName,
             'generated_at'        => date('F j, Y, g:i A'),
             'generated_iso'       => date('c'),
-        ]);
+        ];
+
+        try {
+            cache()->save($cacheKey, $responsePayload, 45);
+        } catch (\Throwable $e) {
+            // Non-fatal
+        }
+
+        return $this->successResponse('Executive analytics retrieved.', $responsePayload);
     }
 
     /**
@@ -693,6 +713,10 @@ class DirectorController extends BaseController
         $unitId = self::UNIT_MAP[strtoupper($unitCode)] ?? null;
         if (!$unitId) {
             return $this->errorResponse("Unknown unit code: {$unitCode}.");
+        }
+
+        if ($forbidden = $this->assertUnitAccess($unitId)) {
+            return $forbidden;
         }
 
         $stats   = $this->ticketModel->getStatsByUnit($unitId);

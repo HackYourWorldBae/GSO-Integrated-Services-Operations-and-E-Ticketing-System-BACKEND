@@ -25,6 +25,82 @@ class SystemSettingModel extends Model
     protected $createdField  = 'created_at';
     protected $updatedField  = 'updated_at';
 
+    private const SENSITIVE_KEYS = [
+        'google_drive_client_secret',
+        'google_drive_refresh_token',
+        'google_drive_credentials_json',
+        'resend_api_key',
+    ];
+
+    private const ENC_PREFIX = 'ENC::';
+    private const MAINTENANCE_CACHE_KEY = 'system_maintenance_settings';
+    private const MAINTENANCE_CACHE_TTL = 15;
+
+    private function invalidateMaintenanceCache(): void
+    {
+        try {
+            cache()->delete(self::MAINTENANCE_CACHE_KEY);
+        } catch (\Throwable $e) {
+            // Non-fatal
+        }
+    }
+
+    /**
+     * Derive a dedicated 256-bit AES key for system_settings from encryption.key.
+     */
+    private function getSettingsEncryptionKey(): string
+    {
+        $rawKey = env('encryption.key') ?: getenv('encryption.key');
+        if (empty($rawKey)) {
+            throw new \RuntimeException('encryption.key is not configured.');
+        }
+
+        return hash_hmac('sha256', 'gso-system-settings-key', (string) $rawKey, true);
+    }
+
+    /**
+     * Encrypt a sensitive setting value with AES-256-GCM.
+     */
+    private function encryptValue(string $plaintext): string
+    {
+        $key = $this->getSettingsEncryptionKey();
+        $iv  = random_bytes(12);
+        $tag = '';
+        $ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+        if ($ciphertext === false) {
+            throw new \RuntimeException('Failed to encrypt system setting.');
+        }
+
+        return self::ENC_PREFIX . base64_encode($iv . $tag . $ciphertext);
+    }
+
+    /**
+     * Decrypt a setting value if it carries the ENC:: prefix.
+     */
+    private function decryptValue(string $value): string
+    {
+        if (!str_starts_with($value, self::ENC_PREFIX)) {
+            return $value; // Legacy plaintext compatibility until re-saved
+        }
+
+        $decoded = base64_decode(substr($value, strlen(self::ENC_PREFIX)), true);
+        if ($decoded === false || strlen($decoded) <= 28) {
+            throw new \RuntimeException('Encrypted system setting payload is corrupted.');
+        }
+
+        $key        = $this->getSettingsEncryptionKey();
+        $iv         = substr($decoded, 0, 12);
+        $tag        = substr($decoded, 12, 16);
+        $ciphertext = substr($decoded, 28);
+
+        $plaintext = openssl_decrypt($ciphertext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+        if ($plaintext === false) {
+            throw new \RuntimeException('Failed to decrypt system setting.');
+        }
+
+        return $plaintext;
+    }
+
     /**
      * Retrieve a setting by key with .env fallback.
      */
@@ -33,10 +109,15 @@ class SystemSettingModel extends Model
         try {
             $record = $this->where('key', $key)->first();
             if ($record && isset($record['value']) && $record['value'] !== '') {
-                return $record['value'];
+                $val = (string) $record['value'];
+                if (in_array($key, self::SENSITIVE_KEYS, true)) {
+                    return $this->decryptValue($val);
+                }
+                return $val;
             }
         } catch (\Throwable $e) {
-            // Defensive: if DB connection fails, proceed to .env fallback
+            // Defensive: if DB connection or decryption fails, log and proceed to .env fallback
+            log_message('error', "[SystemSettingModel::getSetting] Error for key '{$key}': " . $e->getMessage());
         }
 
         // Fallbacks to environment variables
@@ -61,24 +142,37 @@ class SystemSettingModel extends Model
     }
 
     /**
-     * Persist or update a system setting.
+     * Persist or update a system setting (encrypting sensitive keys at rest).
      */
     public function setSetting(string $key, ?string $value, ?string $description = null): bool
     {
+        $storedValue = $value;
+        if ($storedValue !== null && $storedValue !== '' && in_array($key, self::SENSITIVE_KEYS, true)) {
+            $storedValue = $this->encryptValue($storedValue);
+        }
+
         $existing = $this->where('key', $key)->first();
         if ($existing) {
-            $data = ['value' => $value];
+            $data = ['value' => $storedValue];
             if ($description !== null) {
                 $data['description'] = $description;
             }
-            return $this->update($key, $data);
+            $result = $this->update($key, $data);
+        } else {
+            $result = (bool) $this->insert([
+                'key'         => $key,
+                'value'       => $storedValue,
+                'description' => $description ?? "Configuration key: {$key}",
+            ]);
         }
 
-        return (bool) $this->insert([
-            'key'         => $key,
-            'value'       => $value,
-            'description' => $description ?? "Configuration key: {$key}",
-        ]);
+        if (str_starts_with($key, 'maintenance_')) {
+            $this->invalidateMaintenanceCache();
+        } elseif ($key === 'work_start_time' || $key === 'work_end_time' || str_starts_with($key, 'lunch_') || str_starts_with($key, 'morning_break_') || str_starts_with($key, 'afternoon_break_') || str_starts_with($key, 'exclude_') || str_starts_with($key, 'continuation_') || $key === 'daily_continuation_enabled' || $key === 'standard_daily_hours') {
+            \App\Libraries\WorkCalendar::clearCache();
+        }
+
+        return $result;
     }
 
     /**
@@ -115,26 +209,63 @@ class SystemSettingModel extends Model
      */
     public function isMaintenanceActive(): bool
     {
-        $val = $this->getSetting('maintenance_mode', '0');
-        return $val === '1' || $val === 'true' || $val === 1 || $val === true;
+        return (bool) ($this->getMaintenanceDetails()['active'] ?? false);
     }
 
     /**
-     * Retrieve structured maintenance mode metadata.
+     * Retrieve structured maintenance mode metadata (cached briefly to avoid per-request DB hits).
      */
     public function getMaintenanceDetails(): array
     {
-        $active    = $this->isMaintenanceActive();
-        $message   = $this->getSetting('maintenance_message') ?: 'The system is currently undergoing scheduled maintenance. Please check back shortly.';
-        $countdown = (int) ($this->getSetting('maintenance_countdown_seconds') ?: 30);
-        $timestamp = $this->getSetting('maintenance_activated_at');
+        try {
+            $cached = cache()->get(self::MAINTENANCE_CACHE_KEY);
+            if (is_array($cached) && array_key_exists('active', $cached)) {
+                return $cached;
+            }
+        } catch (\Throwable $e) {
+            // Fall through to DB
+        }
 
-        return [
+        $keys = [
+            'maintenance_mode',
+            'maintenance_message',
+            'maintenance_countdown_seconds',
+            'maintenance_activated_at',
+        ];
+        $map = [];
+        try {
+            $rows = $this->select('key, value')->whereIn('key', $keys)->findAll();
+            foreach ($rows as $row) {
+                if (isset($row['key']) && isset($row['value']) && $row['value'] !== '') {
+                    $map[$row['key']] = (string) $row['value'];
+                }
+            }
+        } catch (\Throwable $e) {
+            log_message('error', '[SystemSettingModel::getMaintenanceDetails] Error: ' . $e->getMessage());
+        }
+
+        $modeVal   = $map['maintenance_mode'] ?? '0';
+        $active    = ($modeVal === '1' || $modeVal === 'true');
+        $message   = !empty($map['maintenance_message'])
+            ? $map['maintenance_message']
+            : 'The system is currently undergoing scheduled maintenance. Please check back shortly.';
+        $countdown = (int) ($map['maintenance_countdown_seconds'] ?? 30);
+        $timestamp = $map['maintenance_activated_at'] ?? null;
+
+        $details = [
             'active'            => $active,
             'message'           => $message,
             'countdown_seconds' => max(5, min(300, $countdown)),
             'activated_at'      => $timestamp,
         ];
+
+        try {
+            cache()->save(self::MAINTENANCE_CACHE_KEY, $details, self::MAINTENANCE_CACHE_TTL);
+        } catch (\Throwable $e) {
+            // Non-fatal
+        }
+
+        return $details;
     }
 
     /**
@@ -154,6 +285,8 @@ class SystemSettingModel extends Model
 
         $now = $active ? date('Y-m-d H:i:s') : null;
         $this->setSetting('maintenance_activated_at', $now, 'Timestamp when maintenance mode was initiated');
+
+        $this->invalidateMaintenanceCache();
 
         return true;
     }

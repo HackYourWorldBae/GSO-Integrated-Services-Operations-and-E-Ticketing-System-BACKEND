@@ -18,14 +18,13 @@ class FileSecurityService
 
     public function __construct()
     {
-        // Resolve a 256-bit (32-byte) binary key from env or fallback to hashed JWT secret
+        // Resolve a 256-bit (32-byte) binary key strictly from encryption.key
         $rawKey = env('encryption.key') ?: getenv('encryption.key');
-        if (!empty($rawKey)) {
-            $this->encryptionKey = hash('sha256', $rawKey, true);
-        } else {
-            $fallbackSecret = env('JWT_SECRET') ?: getenv('JWT_SECRET') ?: 'BSU_GSO_MASTER_SECRET_KEY_DEFAULT_2026';
-            $this->encryptionKey = hash('sha256', $fallbackSecret . '_gso_file_key', true);
+        if (empty($rawKey)) {
+            throw new RuntimeException('encryption.key is not configured.');
         }
+
+        $this->encryptionKey = hash('sha256', (string) $rawKey, true);
     }
 
     /**
@@ -55,27 +54,55 @@ class FileSecurityService
             return ['safe' => false, 'reason' => "The extension .{$ext} is strictly prohibited for security reasons."];
         }
 
-        // 2. Magic byte / True MIME verification
-        $finfo = finfo_open(FILEINFO_MIME_TYPE);
-        $trueMime = finfo_file($finfo, $filePath);
-        finfo_close($finfo);
-
-        $allowedMimes = [
-            'image/jpeg', 'image/png', 'image/jpg', 'image/webp',
-            'application/pdf',
-            'application/msword',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            'application/vnd.ms-excel',
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            'application/zip', 'application/x-zip-compressed',
-            'text/plain', 'text/csv'
+        // 2. Magic byte / True MIME verification (strict extension-to-MIME allowlist)
+        $extToMimes = [
+            'jpg'  => ['image/jpeg'],
+            'jpeg' => ['image/jpeg'],
+            'png'  => ['image/png'],
+            'webp' => ['image/webp'],
+            'pdf'  => ['application/pdf'],
+            'doc'  => ['application/msword', 'application/vnd.ms-office', 'application/CDFV2'],
+            'docx' => ['application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/zip', 'application/x-zip-compressed'],
+            'xls'  => ['application/vnd.ms-excel', 'application/vnd.ms-office', 'application/CDFV2'],
+            'xlsx' => ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/zip', 'application/x-zip-compressed'],
+            'csv'  => ['text/plain', 'text/csv', 'application/csv'],
+            'txt'  => ['text/plain'],
         ];
 
-        if (!in_array($trueMime, $allowedMimes, true)) {
-            // Also check if text/plain or octet-stream for legitimate office documents
-            $allowedSpecialExts = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'png', 'jpg', 'jpeg', 'webp', 'csv', 'txt'];
-            if (!in_array($ext, $allowedSpecialExts, true)) {
-                return ['safe' => false, 'reason' => "Invalid or unverified file type ({$trueMime})."];
+        if (!isset($extToMimes[$ext])) {
+            return ['safe' => false, 'reason' => "Unsupported or disallowed file extension (.{$ext})."];
+        }
+
+        $trueMime = '';
+        if (function_exists('finfo_open')) {
+            $finfo = finfo_open(FILEINFO_MIME_TYPE);
+            $trueMime = ($finfo !== false ? finfo_file($finfo, $filePath) : '') ?: '';
+            if ($finfo !== false) {
+                finfo_close($finfo);
+            }
+        } elseif (function_exists('mime_content_type')) {
+            $trueMime = (string) (@mime_content_type($filePath) ?: '');
+        } else {
+            return ['safe' => false, 'reason' => 'Server MIME inspection is unavailable.'];
+        }
+
+        if (!in_array($trueMime, $extToMimes[$ext], true)) {
+            return ['safe' => false, 'reason' => "File content ({$trueMime}) does not match extension (.{$ext})."];
+        }
+
+        // Verify OOXML container structure when reported as generic ZIP
+        if (in_array($ext, ['docx', 'xlsx'], true) && in_array($trueMime, ['application/zip', 'application/x-zip-compressed'], true)) {
+            if (class_exists(\ZipArchive::class)) {
+                $zip = new \ZipArchive();
+                if ($zip->open($filePath) !== true) {
+                    return ['safe' => false, 'reason' => "Invalid .{$ext} archive structure."];
+                }
+                $requiredEntry = $ext === 'docx' ? 'word/document.xml' : 'xl/workbook.xml';
+                $hasEntry = ($zip->locateName($requiredEntry) !== false);
+                $zip->close();
+                if (!$hasEntry) {
+                    return ['safe' => false, 'reason' => "Uploaded .{$ext} file is missing required document structure."];
+                }
             }
         }
 
@@ -105,31 +132,45 @@ class FileSecurityService
             }
         }
 
-        // 4. Content scanning for embedded scripts (up to first 2MB for performance)
+        // 4. Chunked content scanning across the full file (up to 15MB) with overlap
         rewind($handle);
-        $chunk = fread($handle, 2 * 1024 * 1024);
-        fclose($handle);
-
-        $lowerChunk = strtolower($chunk);
-
-        // Disallow PHP opening tags in any uploaded document
-        if (str_contains($lowerChunk, '<?php') || str_contains($lowerChunk, '<?=')) {
-            return ['safe' => false, 'reason' => 'Embedded server-side script tag (PHP) detected.'];
-        }
-
-        // Disallow dangerous script tags in SVG or disguised HTML/XML
         $scriptPatterns = [
             '<script', '</script>', 'javascript:',
             'onload=', 'onerror=', 'onmouseover=',
             'eval(', 'passthru(', 'shell_exec(', 'proc_open(',
             'system(', 'popen('
         ];
+        $maxScanBytes = 15 * 1024 * 1024;
+        $chunkSize    = 1024 * 1024;
+        $overlapSize  = 256;
+        $bytesScanned = 0;
+        $tail         = '';
 
-        foreach ($scriptPatterns as $pattern) {
-            if (str_contains($lowerChunk, $pattern)) {
-                return ['safe' => false, 'reason' => "Potentially malicious script payload detected ({$pattern})."];
+        while (!feof($handle) && $bytesScanned < $maxScanBytes) {
+            $chunk = fread($handle, $chunkSize);
+            if ($chunk === false || $chunk === '') {
+                break;
             }
+            $bytesScanned += strlen($chunk);
+            $window     = $tail . $chunk;
+            $lowerChunk = strtolower($window);
+
+            // Disallow PHP opening tags in any uploaded document
+            if (str_contains($lowerChunk, '<?php') || str_contains($lowerChunk, '<?=')) {
+                fclose($handle);
+                return ['safe' => false, 'reason' => 'Embedded server-side script tag (PHP) detected.'];
+            }
+
+            foreach ($scriptPatterns as $pattern) {
+                if (str_contains($lowerChunk, $pattern)) {
+                    fclose($handle);
+                    return ['safe' => false, 'reason' => "Potentially malicious script payload detected ({$pattern})."];
+                }
+            }
+
+            $tail = strlen($window) > $overlapSize ? substr($window, -$overlapSize) : $window;
         }
+        fclose($handle);
 
         return ['safe' => true, 'reason' => null];
     }
@@ -148,7 +189,7 @@ class FileSecurityService
             throw new RuntimeException("Failed to read file for encryption: {$sourcePath}");
         }
 
-        $iv = openssl_random_pseudo_bytes(12); // Standard 96-bit IV for AES-GCM
+        $iv  = random_bytes(12); // CSPRNG 96-bit IV for AES-GCM
         $tag = '';
 
         $ciphertext = openssl_encrypt(
@@ -195,8 +236,16 @@ class FileSecurityService
             return null;
         }
 
+        if ($ivHex === '' || $tagHex === '' || !ctype_xdigit($ivHex) || !ctype_xdigit($tagHex) || strlen($ivHex) !== 24 || strlen($tagHex) !== 32) {
+            return null;
+        }
+
         $iv  = hex2bin($ivHex);
         $tag = hex2bin($tagHex);
+
+        if ($iv === false || $tag === false || strlen($iv) !== 12 || strlen($tag) !== 16) {
+            return null;
+        }
 
         $plaintext = openssl_decrypt(
             $ciphertext,
@@ -221,7 +270,7 @@ class FileSecurityService
             throw new \RuntimeException("Failed to read file for encryption: {$sourcePath}");
         }
 
-        $iv  = openssl_random_pseudo_bytes(12);
+        $iv  = random_bytes(12);
         $tag = '';
 
         $ciphertext = openssl_encrypt(

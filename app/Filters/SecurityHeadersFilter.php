@@ -29,8 +29,10 @@ class SecurityHeadersFilter implements FilterInterface
         // 2. Prevent clickjacking (don't allow framing of API responses)
         $response->setHeader('X-Frame-Options', 'DENY');
 
-        // 3. Enable legacy browser XSS filtering
-        $response->setHeader('X-XSS-Protection', '1; mode=block');
+        // 3. Default restrictive CSP for API responses (do not overwrite stricter per-endpoint CSP)
+        if (!$response->hasHeader('Content-Security-Policy')) {
+            $response->setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+        }
 
         // 4. Strict Referrer Policy to prevent leaking sensitive query strings across domains
         $response->setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -39,7 +41,8 @@ class SecurityHeadersFilter implements FilterInterface
         $response->setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
 
         // 6. Enforce HSTS if running over HTTPS or in production environment
-        if ($request->isSecure() || getenv('CI_ENVIRONMENT') === 'production') {
+        $isProd = defined('ENVIRONMENT') && ENVIRONMENT === 'production';
+        if ($request->isSecure() || $isProd) {
             $response->setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
         }
 

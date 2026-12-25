@@ -35,6 +35,8 @@ use Config\Database;
  */
 class TicketActionController extends BaseController
 {
+    use Concerns\TicketEnrichmentTrait;
+
     private TicketModel $ticketModel;
     private TicketLogModel $logModel;
     private NotificationModel $notificationModel;
@@ -221,21 +223,24 @@ class TicketActionController extends BaseController
             }
         }
 
+        $db = Database::connect();
+        $db->transStart();
+
         $this->ticketModel->update($ticketId, $updateData);
 
         // Borrowing sync: borrowing tickets move from pending_director -> approved_director
         // so they appear in the unit Admin approved queue ready for inventory assignment.
-        try {
-            if ($isBorrowing) {
-                (new BorrowingRequestModel())
-                    ->where('ticket_id', $ticketId)
-                    ->where('status', 'pending_director')
-                    ->set(['status' => 'approved_director', 'updated_at' => date('Y-m-d H:i:s')])
-                    ->update();
-                $logMessage .= " Borrowing {$approverTitle} approval synced.";
+        if ($isBorrowing) {
+            $syncOk = (new BorrowingRequestModel())
+                ->where('ticket_id', $ticketId)
+                ->where('status', 'pending_director')
+                ->set(['status' => 'approved_director', 'updated_at' => date('Y-m-d H:i:s')])
+                ->update();
+            if ($syncOk === false) {
+                $db->transRollback();
+                return $this->errorResponse('Failed to sync borrowing approval status.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
             }
-        } catch (\Throwable $borrowSyncErr) {
-            log_message('error', '[TicketActionController::approve] Borrowing sync failed: ' . $borrowSyncErr->getMessage());
+            $logMessage .= " Borrowing {$approverTitle} approval synced.";
         }
 
         $this->logModel->logAction($ticketId, $userId, 'Status Changed', $logMessage);
@@ -253,6 +258,12 @@ class TicketActionController extends BaseController
             $notifTitle,
             $notifBody
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to approve ticket.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         $this->notifyRequestorByEmail(
             $ticket['user_id'],
@@ -1027,6 +1038,9 @@ class TicketActionController extends BaseController
             return $this->errorResponse('A decline reason is required.', ['decline_reason' => ['Required.']], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
+        $db = Database::connect();
+        $db->transStart();
+
         $this->ticketModel->update($ticketId, [
             'status'              => 'declined',
             'status_label'        => 'Declined',
@@ -1040,26 +1054,32 @@ class TicketActionController extends BaseController
         ]);
 
         // Borrowing sync: declined borrowing tickets are cancelled in the borrowing workflow.
-        try {
-            if (BorrowingWorkflow::isBorrowingTicket($ticket)) {
-                (new BorrowingRequestModel())
-                    ->where('ticket_id', $ticketId)
-                    ->where('status', BorrowingWorkflow::STATUS_PENDING_DIRECTOR)
-                    ->set(['status' => BorrowingWorkflow::STATUS_CANCELLED, 'updated_at' => date('Y-m-d H:i:s')])
-                    ->update();
+        if (BorrowingWorkflow::isBorrowingTicket($ticket)) {
+            $syncOk = (new BorrowingRequestModel())
+                ->where('ticket_id', $ticketId)
+                ->where('status', BorrowingWorkflow::STATUS_PENDING_DIRECTOR)
+                ->set(['status' => BorrowingWorkflow::STATUS_CANCELLED, 'updated_at' => date('Y-m-d H:i:s')])
+                ->update();
+            if ($syncOk === false) {
+                $db->transRollback();
+                return $this->errorResponse('Failed to sync borrowing cancellation status.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
             }
-        } catch (\Throwable $borrowSyncErr) {
-            log_message('error', '[TicketActionController::decline] Borrowing sync failed: ' . $borrowSyncErr->getMessage());
         }
 
         $this->logModel->logAction($ticketId, $this->currentUserId(), 'Declined', "Ticket declined. Reason: {$reason}");
 
         $this->notificationModel->createNotification(
-            $ticket['user_id'], 
-            'warning', 
-            "Ticket Declined", 
+            $ticket['user_id'],
+            'warning',
+            "Ticket Declined",
             "Your request (#{$ticketId}) was declined. Reason: {$reason}"
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to decline ticket.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         $this->notifyRequestorByEmail(
             $ticket['user_id'],
@@ -1772,11 +1792,21 @@ class TicketActionController extends BaseController
             $updateData['title'] = $newService;
         }
 
-        // Check if an explicit unit transfer was requested or if unit should be switched
+        // Check if an explicit unit transfer was requested
         $targetUnitId = isset($body['unit_id']) ? (int) $body['unit_id'] : null;
         if ($targetUnitId && in_array($targetUnitId, [1, 2, 3], true) && $targetUnitId !== (int) $ticket['unit_id']) {
+            if ($this->currentUserRole() !== 'superadmin') {
+                return $this->forbiddenResponse('Only Superadmin may transfer a ticket to a different unit.');
+            }
+            $hasBorrowing = (new BorrowingRequestModel())->hasBorrowingRequest($ticketId);
+            $hasSsuDetail = $db->table('ssu_incident_details')->where('ticket_id', $ticketId)->countAllResults() > 0;
+            if ($hasBorrowing || BorrowingWorkflow::isBorrowingTicket($ticket) || $hasSsuDetail || (int) $ticket['unit_id'] === 3 || $targetUnitId === 3) {
+                return $this->errorResponse('Borrowing and SSU incident tickets cannot be transferred across units.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+            }
             $updateData['unit_id'] = $targetUnitId;
         }
+
+        $actorLabel = $this->currentUserRole() === 'superadmin' ? 'by Superadmin' : 'by Unit Admin';
 
         $this->ticketModel->update($ticketId, $updateData);
 
@@ -1823,7 +1853,7 @@ class TicketActionController extends BaseController
                     $admin['id'],
                     'info',
                     "Ticket Transferred to Your Unit",
-                    "Ticket #{$ticketId} has been recategorized as \"{$newService}\" and transferred to your queue by the Director."
+                    "Ticket #{$ticketId} has been recategorized as \"{$newService}\" and transferred to your queue {$actorLabel}."
                 );
             }
         }
@@ -1875,18 +1905,48 @@ class TicketActionController extends BaseController
             return $this->errorResponse('Please specify extension working days, a new target date, or overtime hours.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
-        // Calculate new target date using WorkCalendar
-        $baseDate = !empty($ticket['extended_completion_date'])
-            ? new \DateTime($ticket['extended_completion_date'])
-            : (!empty($ticket['assignment']['implementation_date'])
-                ? new \DateTime($ticket['assignment']['implementation_date'])
-                : (!empty($ticket['project_target_date'])
-                    ? new \DateTime($ticket['project_target_date'])
-                    : new \DateTime()));
+        $db = Database::connect();
 
-        $extendedDate = !empty($body['extended_date'])
-            ? sanitize_string($body['extended_date'])
-            : \App\Libraries\WorkCalendar::addWorkingDays($baseDate, max(1, $extensionDays))->format('Y-m-d');
+        // Look up latest active assignment so extension uses real assignment date
+        $latestAssignment = $db->table('ticket_assignments')
+            ->where('ticket_id', $ticketId)
+            ->where('completed_at IS NULL')
+            ->orderBy('id', 'DESC')
+            ->get(1)
+            ->getRowArray();
+
+        $rawBaseDate = !empty($ticket['extended_completion_date'])
+            ? $ticket['extended_completion_date']
+            : (!empty($latestAssignment['extended_completion_date'])
+                ? $latestAssignment['extended_completion_date']
+                : (!empty($latestAssignment['implementation_date'])
+                    ? $latestAssignment['implementation_date']
+                    : (!empty($ticket['target_completion_date'])
+                        ? $ticket['target_completion_date']
+                        : (!empty($ticket['project_target_date'])
+                            ? $ticket['project_target_date']
+                            : date('Y-m-d')))));
+
+        try {
+            $baseDate = new \DateTime(substr((string) $rawBaseDate, 0, 10));
+        } catch (\Throwable $e) {
+            $baseDate = new \DateTime();
+        }
+
+        if (!empty($body['extended_date'])) {
+            $rawExtendedDate = sanitize_string($body['extended_date']);
+            $parsedExtended  = \DateTime::createFromFormat('Y-m-d', $rawExtendedDate);
+            if ($parsedExtended === false || $parsedExtended->format('Y-m-d') !== $rawExtendedDate) {
+                return $this->errorResponse(
+                    'Invalid extended_date format. Use YYYY-MM-DD.',
+                    ['extended_date' => ['Invalid date format.']],
+                    ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
+            $extendedDate = $rawExtendedDate;
+        } else {
+            $extendedDate = \App\Libraries\WorkCalendar::addWorkingDays($baseDate, max(1, $extensionDays))->format('Y-m-d');
+        }
 
         $totalExtensionDays = (int) ($ticket['extension_days'] ?? 0) + max(0, $extensionDays);
         $totalOvertime      = (float) ($ticket['overtime_hours'] ?? 0) + max(0.0, $overtime);
@@ -1899,10 +1959,11 @@ class TicketActionController extends BaseController
             'updated_at'               => date('Y-m-d H:i:s'),
         ];
 
+        $db->transStart();
+
         $this->ticketModel->update($ticketId, $updateData);
 
         // Update active assignment's implementation date & overtime hours
-        $db = Database::connect();
         $db->table('ticket_assignments')
            ->where('ticket_id', $ticketId)
            ->where('completed_at IS NULL')
@@ -1927,6 +1988,12 @@ class TicketActionController extends BaseController
             "Ticket Timeline Extended",
             "Project schedule for ticket #{$ticketId} adjusted to {$extendedDate} due to unforeseen circumstance: {$reason}"
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to extend ticket timeline.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         return $this->successResponse('Ticket timeline extended successfully.', [
             'ticket_id'                => $ticketId,
@@ -1991,8 +2058,21 @@ class TicketActionController extends BaseController
         $finalWorkingDays    = $workingDays ?: max(1, (int) ($assignment['working_days'] ?? $ticket['project_working_days'] ?? 1) + $extensionDays);
 
         // Calculate new target completion date using institutional WorkCalendar (excluding weekends and official Philippine non-working holidays)
-        $baseDateObj = new \DateTime($currentImplDateOnly);
+        try {
+            $baseDateObj = \DateTime::createFromFormat('Y-m-d', $currentImplDateOnly);
+            if ($baseDateObj === false || $baseDateObj->format('Y-m-d') !== $currentImplDateOnly) {
+                throw new \InvalidArgumentException('Invalid date');
+            }
+        } catch (\Throwable $e) {
+            return $this->errorResponse(
+                'Invalid implementation_date format. Use YYYY-MM-DD.',
+                ['implementation_date' => ['Invalid date format.']],
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
         $calculatedTargetDate = \App\Libraries\WorkCalendar::addWorkingDays($baseDateObj, max(1, $finalWorkingDays))->format('Y-m-d H:i:s');
+
+        $db->transStart();
 
         // Update active assignment
         if ($assignment) {
@@ -2039,7 +2119,7 @@ class TicketActionController extends BaseController
         $logDetails = "Schedule Updated: Implementation Date set to {$currentImplDateOnly}, Working Days: {$finalWorkingDays} (Target: " . substr($calculatedTargetDate, 0, 10) . "). Reason: {$reason}";
         $this->logModel->logAction($ticketId, $this->currentUserId(), 'Schedule Updated', $logDetails);
 
-        // Notify Requestor
+        // Notify Requestor (in-app inside transaction)
         if ($notifyRequestor) {
             $notifTitle = "Ticket Schedule Updated";
             $notifBody  = "The schedule for your request (#{$ticketId}) has been updated to {$currentImplDateOnly} ({$finalWorkingDays} working day(s))." . ($reason ? " Reason: {$reason}" : "");
@@ -2050,7 +2130,16 @@ class TicketActionController extends BaseController
                 $notifTitle,
                 $notifBody
             );
+        }
 
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to reschedule ticket.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        // Send email strictly post-commit
+        if ($notifyRequestor) {
             $this->notifyRequestorByEmail(
                 $ticket['user_id'],
                 $ticketId,
@@ -2087,7 +2176,11 @@ class TicketActionController extends BaseController
             return $this->notFoundResponse('Ticket');
         }
 
-        if ($forbidden = $this->assertTicketAccess($ticket)) {
+        if ($this->currentUserRole() === 'worker') {
+            if (!$this->isWorkerAssignedToTicket($ticketId, (string) $this->currentUserId())) {
+                return $this->forbiddenResponse('You can only complete tickets assigned to you.');
+            }
+        } elseif ($forbidden = $this->assertTicketAccess($ticket)) {
             return $forbidden;
         }
 
@@ -2201,68 +2294,8 @@ class TicketActionController extends BaseController
 
         $this->ticketModel->update($ticketId, $updateData);
 
-        // Mark active assignment as completed and set worker to available
-        $assignments = $db->query(
-            "SELECT personnel_id FROM ticket_assignments WHERE ticket_id = ? AND completed_at IS NULL",
-            [$ticketId]
-        )->getResultArray();
-
-        $personnelModel = new \App\Models\PersonnelModel();
-        foreach ($assignments as $ass) {
-            if (!empty($ass['personnel_id'])) {
-                // Check if worker has pending active or paused assignments
-                $otherActiveAss = $db->table('ticket_assignments')
-                    ->where('personnel_id', $ass['personnel_id'])
-                    ->where('ticket_id !=', $ticketId)
-                    ->where('completed_at IS NULL')
-                    ->get()->getResultArray();
-
-                $hasRunning = false;
-                foreach ($otherActiveAss as $other) {
-                    if ($other['status'] === 'paused') {
-                        // Unpause this assignment as the emergency job is now complete
-                        $db->table('ticket_assignments')
-                            ->where('id', $other['id'])
-                            ->update(['status' => 'active']);
-
-                        $hasRunning = true;
-
-                        // Check if the preempted ticket still has other paused assignments
-                        $remainingPaused = $db->table('ticket_assignments')
-                            ->where('ticket_id', $other['ticket_id'])
-                            ->where('status', 'paused')
-                            ->where('completed_at IS NULL')
-                            ->countAllResults();
-
-                        if ($remainingPaused === 0) {
-                            $db->table('tickets')
-                                ->where('id', $other['ticket_id'])
-                                ->where('status_label', 'Paused (Emergency Preempted)')
-                                ->update([
-                                    'status_label' => 'Job Started',
-                                    'updated_at'   => date('Y-m-d H:i:s'),
-                                ]);
-
-                            $this->logModel->logAction(
-                                $other['ticket_id'],
-                                $this->currentUserId(),
-                                'Status Changed',
-                                "Work resumed from emergency preemption as personnel returned from completed Ticket #{$ticketId}."
-                            );
-                        }
-                    } elseif ($other['status'] === 'active') {
-                        $hasRunning = true;
-                    }
-                }
-
-                $newWorkerStatus = $hasRunning ? 'working' : 'available';
-
-                $personnelModel->update($ass['personnel_id'], [
-                    'status'     => $newWorkerStatus,
-                    'updated_at' => date('Y-m-d H:i:s'),
-                ]);
-            }
-        }
+        // Safely release assigned workers (preserves on_leave/inactive/retired, checks other active assignments, resumes paused)
+        $this->releaseWorkersAfterTicketClosure($ticketId, $this->currentUserId());
 
         $assignmentUpdate = [
             'completed_at' => date('Y-m-d H:i:s'),
@@ -2363,8 +2396,20 @@ class TicketActionController extends BaseController
             return $this->notFoundResponse('Ticket');
         }
 
-        if ($forbidden = $this->assertUnitAccess((int) $ticket['unit_id'])) {
+        if ($this->currentUserRole() === 'worker') {
+            if (!$this->isWorkerAssignedToTicket($ticketId, (string) $this->currentUserId())) {
+                return $this->forbiddenResponse('You can only update materials for tickets assigned to you.');
+            }
+        } elseif ($forbidden = $this->assertUnitAccess((int) $ticket['unit_id'])) {
             return $forbidden;
+        }
+
+        if (!empty($ticket['is_archived']) || in_array($ticket['status'] ?? '', ['closed', 'declined', 'cancelled'], true)) {
+            return $this->errorResponse(
+                "Cannot update materials on a {$ticket['status']} or archived ticket.",
+                [],
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
         }
 
         $body = $this->request->getJSON(true) ?? [];
@@ -2492,8 +2537,26 @@ class TicketActionController extends BaseController
 
         $userId = $this->currentUserId();
         $role   = $this->currentUserRole();
-        if ((string)$ticket['user_id'] !== (string)$userId && !in_array($role, ['admin', 'director', 'superadmin'], true)) {
-            return $this->forbiddenResponse('You do not have permission to verify and close this ticket.');
+        if ((string) $ticket['user_id'] !== (string) $userId) {
+            if ($forbidden = $this->assertUnitAccess((int) $ticket['unit_id'])) {
+                return $forbidden;
+            }
+        }
+
+        if (!empty($ticket['is_archived']) || ($ticket['status'] ?? '') !== 'resolved') {
+            return $this->errorResponse(
+                "Only resolved tickets can be verified and closed. Current status: {$ticket['status']}.",
+                [],
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
+
+        if (BorrowingWorkflow::isBorrowingTicket($ticket) || (new BorrowingRequestModel())->hasBorrowingRequest($ticketId)) {
+            return $this->errorResponse(
+                'Borrowing requests must be completed via the item return workflow.',
+                [],
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
         }
 
         $db = Database::connect();
@@ -2517,20 +2580,8 @@ class TicketActionController extends BaseController
            ->where('completed_at IS NULL')
            ->update(['completed_at' => date('Y-m-d H:i:s'), 'status' => 'completed']);
 
-        // Set worker back to available if not on leave
-        $assignments = $db->table('ticket_assignments')->where('ticket_id', $ticketId)->get()->getResultArray();
-        $personnelModel = new \App\Models\PersonnelModel();
-        foreach ($assignments as $a) {
-            if (!empty($a['personnel_id'])) {
-                $worker = $personnelModel->find($a['personnel_id']);
-                if ($worker && $worker['status'] !== 'on_leave') {
-                    $personnelModel->update($a['personnel_id'], [
-                        'status'     => 'available',
-                        'updated_at' => date('Y-m-d H:i:s'),
-                    ]);
-                }
-            }
-        }
+        // Safely release assigned workers
+        $this->releaseWorkersAfterTicketClosure($ticketId, $userId);
 
         $db->transComplete();
 

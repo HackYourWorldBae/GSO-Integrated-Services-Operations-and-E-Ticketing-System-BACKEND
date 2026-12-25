@@ -53,60 +53,59 @@ class TicketController extends BaseController
 
     /**
      * Get active (non-archived) tickets for the currently authenticated user.
+     * Supports optional ?page=&per_page= (default 200, max 500) while preserving exact response keys.
      */
     public function myRequests(): ResponseInterface
     {
         $userId  = $this->currentUserId();
-        $tickets = $this->ticketModel->getActiveByUser($userId);
-        $tickets = $this->enrichTickets($tickets);
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 200)));
+        $offset  = ($page - 1) * $perPage;
+
+        $total      = $this->ticketModel->countActiveByUser($userId);
+        $hasUnrated = $this->ticketModel->hasUnratedTicketForUser($userId);
+        $tickets    = $this->ticketModel->getActiveByUser($userId, $perPage, $offset);
+        $tickets    = $this->enrichTickets($tickets);
         $this->filterRequesterAttachments($tickets);
 
-        return $this->successResponse('Active tickets retrieved.', ['tickets' => $tickets]);
+        return $this->successResponse('Active tickets retrieved.', [
+            'tickets'     => $tickets,
+            'has_unrated' => $hasUnrated,
+            'total'       => $total,
+            'page'        => $page,
+            'per_page'    => $perPage,
+            'total_pages' => max(1, (int) ceil($total / $perPage)),
+        ]);
     }
 
     /**
      * Get completed/archived tickets for the currently authenticated user.
+     * Supports optional ?page=&per_page=&search=&unit= (default 200, max 500).
      */
     public function completedRequests(): ResponseInterface
     {
         $userId  = $this->currentUserId();
-        $tickets = $this->ticketModel->getArchivedByUser($userId);
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 200)));
+        $offset  = ($page - 1) * $perPage;
+        $search  = trim((string) ($this->request->getGet('search') ?? ''));
+        $unitRaw = strtoupper(trim((string) ($this->request->getGet('unit') ?? '')));
+        $unitId  = ($unitRaw !== '' && $unitRaw !== 'ALL' && isset(self::UNIT_MAP[$unitRaw]))
+            ? self::UNIT_MAP[$unitRaw]
+            : (is_numeric($unitRaw) && (int) $unitRaw > 0 ? (int) $unitRaw : null);
+
+        $total   = $this->ticketModel->countArchivedByUser($userId, $search ?: null, $unitId);
+        $tickets = $this->ticketModel->getArchivedByUser($userId, $perPage, $offset, $search ?: null, $unitId);
         $tickets = $this->enrichTickets($tickets);
         $this->filterRequesterAttachments($tickets);
 
-        return $this->successResponse('Completed tickets retrieved.', ['tickets' => $tickets]);
-    }
-
-    /**
-     * Strip internal staff documents (Job Order forms, material slips, accomplishment reports)
-     * from the requester's ticket attachments view to ensure sensitive operational details
-     * remain staff-facing only.
-     *
-     * @param array<int, array<string, mixed>> $tickets
-     */
-    private function filterRequesterAttachments(array &$tickets): void
-    {
-        $restrictedKeywords = [
-            'job order', 'job request form', 'joborder', 'work order',
-            'receipt slip', 'material slip', 'materials slip', 'accomplishment'
-        ];
-
-        foreach ($tickets as &$ticket) {
-            if (empty($ticket['attachments'])) {
-                continue;
-            }
-
-            $ticket['attachments'] = array_values(array_filter($ticket['attachments'], function ($att) use ($restrictedKeywords) {
-                $name = strtolower(str_replace(['-', '_'], ' ', (string) ($att['file_name'] ?? '')));
-                foreach ($restrictedKeywords as $keyword) {
-                    if (strpos($name, $keyword) !== false) {
-                        return false;
-                    }
-                }
-                return true;
-            }));
-        }
-        unset($ticket);
+        return $this->successResponse('Completed tickets retrieved.', [
+            'tickets'     => $tickets,
+            'total'       => $total,
+            'page'        => $page,
+            'per_page'    => $perPage,
+            'total_pages' => max(1, (int) ceil($total / $perPage)),
+        ]);
     }
 
     /**
@@ -126,9 +125,11 @@ class TicketController extends BaseController
         $userId = $this->currentUserId();
         $role   = $this->currentUserRole();
 
-        // Must be the owner of the ticket or an elevated administrator
-        if ((string) $ticket['user_id'] !== (string) $userId && !in_array($role, ['admin', 'director', 'superadmin'], true)) {
-            return $this->forbiddenResponse('You do not have permission to cancel this ticket.');
+        // Must be the owner of the ticket or a unit-scoped admin / director / superadmin
+        if ((string) $ticket['user_id'] !== (string) $userId) {
+            if ($forbidden = $this->assertUnitAccess((int) $ticket['unit_id'])) {
+                return $forbidden;
+            }
         }
 
         // Only pending tickets can be cancelled by the requester
@@ -143,6 +144,9 @@ class TicketController extends BaseController
         $body   = $this->request->getJSON(true) ?? [];
         $reason = sanitize_string($body['reason'] ?? $body['cancellation_reason'] ?? 'Cancelled by requestor');
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
         $this->ticketModel->update($ticketId, [
             'status'         => 'cancelled',
             'status_label'   => 'Cancelled by Requestor',
@@ -151,6 +155,24 @@ class TicketController extends BaseController
             'completed_at'   => date('Y-m-d H:i:s'),
             'updated_at'     => date('Y-m-d H:i:s'),
         ]);
+
+        // Sync associated borrowing request (prevent orphaned pending_director rows)
+        $borrowingRow = $db->query('SELECT * FROM borrowing_requests WHERE ticket_id = ? FOR UPDATE', [$ticketId])->getRowArray();
+        if ($borrowingRow && !in_array($borrowingRow['status'], ['returned', 'cancelled'], true)) {
+            $assignedQty = (int) ($borrowingRow['assigned_quantity'] ?? 0);
+            if (!empty($borrowingRow['assigned_inventory_id']) && $assignedQty > 0 && in_array($borrowingRow['status'], ['inventory_assigned', 'ready_for_pickup', 'picked_up', 'overdue'], true)) {
+                $db->query(
+                    'UPDATE inventory_items SET quantity_available = LEAST(quantity_total, quantity_available + ?), updated_at = ? WHERE id = ?',
+                    [$assignedQty, date('Y-m-d H:i:s'), $borrowingRow['assigned_inventory_id']]
+                );
+            }
+            $db->table('borrowing_requests')
+                ->where('id', $borrowingRow['id'])
+                ->update([
+                    'status'     => 'cancelled',
+                    'updated_at' => date('Y-m-d H:i:s'),
+                ]);
+        }
 
         $this->logModel->logAction(
             $ticketId,
@@ -167,7 +189,6 @@ class TicketController extends BaseController
         );
 
         // Notify concerned Unit Admins that the ticket has been cancelled
-        $db = \Config\Database::connect();
         $unitAdmins = $db->query(
             "SELECT id FROM users WHERE role = 'admin' AND unit_id = ? AND status = 'Active'",
             [(int) $ticket['unit_id']]
@@ -196,6 +217,12 @@ class TicketController extends BaseController
                     "Ticket #{$ticketId} ({$ticket['service_type']}) was cancelled. Reason: {$reason}"
                 );
             }
+        }
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to cancel ticket.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         return $this->successResponse('Ticket cancelled successfully.', [
@@ -562,8 +589,24 @@ class TicketController extends BaseController
                     $borrowErrors = [];
                     if ($borrowItemName === '')    { $borrowErrors['item_name'] = ['Item name is required.']; }
                     if ($borrowPurpose === '')    { $borrowErrors['purpose_project'] = ['Purpose / Event or Project Name is required.']; }
-                    if ($borrowDateNeeded === '') { $borrowErrors['date_needed'] = ['Pickup date is required.']; }
-                    if ($borrowReturnDate === '') { $borrowErrors['expected_return_date'] = ['Return date is required.']; }
+                    if ($borrowDateNeeded === '') {
+                        $borrowErrors['date_needed'] = ['Pickup date is required.'];
+                    } else {
+                        $parsedPickup = \DateTime::createFromFormat('Y-m-d', $borrowDateNeeded);
+                        if ($parsedPickup === false || $parsedPickup->format('Y-m-d') !== $borrowDateNeeded) {
+                            $borrowErrors['date_needed'] = ['Pickup date must be a valid YYYY-MM-DD date.'];
+                        }
+                    }
+                    if ($borrowReturnDate === '') {
+                        $borrowErrors['expected_return_date'] = ['Return date is required.'];
+                    } else {
+                        $parsedReturn = \DateTime::createFromFormat('Y-m-d', $borrowReturnDate);
+                        if ($parsedReturn === false || $parsedReturn->format('Y-m-d') !== $borrowReturnDate) {
+                            $borrowErrors['expected_return_date'] = ['Return date must be a valid YYYY-MM-DD date.'];
+                        } elseif (empty($borrowErrors['date_needed']) && $borrowReturnDate < $borrowDateNeeded) {
+                            $borrowErrors['expected_return_date'] = ['Return date must be on or after the pickup date.'];
+                        }
+                    }
                     if (!$borrowTermsAgreed)      { $borrowErrors['terms_agreed'] = ['You must agree to the terms and conditions.']; }
                     if ($borrowerName === '')     { $borrowErrors['borrower_name'] = ['Borrower name is required.']; }
                     if ($borrowerIdNumber === '') { $borrowErrors['borrower_id_number'] = ['Borrower ID number is required.']; }
@@ -732,8 +775,8 @@ class TicketController extends BaseController
             log_message('error', '[TicketController::submitIntake] DB Error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
 
             return $this->errorResponse(
-                'Unable to submit request: ' . $e->getMessage(),
-                ['detail' => $e->getMessage()],
+                'Unable to submit request due to an internal error. Please try again later.',
+                [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );
         }
@@ -744,12 +787,11 @@ class TicketController extends BaseController
         $db->transComplete();
 
         if ($db->transStatus() === false) {
-            $errDetail = !empty($dbErr['message']) ? $dbErr['message'] : 'Transaction failed. Please try again.';
             log_message('error', '[TicketController::submitIntake] Transaction failed. DB Error: ' . json_encode($dbErr) . ' | Last Query: ' . $dbLastQuery);
 
             return $this->errorResponse(
-                'Transaction failed: ' . $errDetail,
-                ['db_error' => $dbErr, 'last_query' => $dbLastQuery],
+                'Unable to submit request. Please try again later.',
+                [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );
         }
@@ -956,29 +998,100 @@ class TicketController extends BaseController
             return $this->errorResponse('Transaction failed.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
+        try {
+            cache()->delete('public_projects_active_1_100');
+            cache()->delete('public_projects_archived_1_100');
+        } catch (\Throwable $e) {
+            // non-fatal
+        }
+
         return $this->successResponse('Project announcement created successfully.', ['ticket_id' => $projectId, 'id' => $projectId], ResponseInterface::HTTP_CREATED);
     }
 
     public function getProjects(): ResponseInterface
     {
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(200, (int) ($this->request->getGet('per_page') ?? 100)));
+        $offset  = ($page - 1) * $perPage;
+        $cacheKey = "public_projects_active_{$page}_{$perPage}";
+
+        try {
+            $cached = cache()->get($cacheKey);
+            if (is_array($cached) && isset($cached['projects'])) {
+                return $this->successResponse('Active projects retrieved.', $cached);
+            }
+        } catch (\Throwable $e) {
+            // fall through
+        }
+
+        $total = (int) $this->ticketModel->where('is_project', 1)
+            ->whereIn('status', ['pending', 'approved', 'processing'])
+            ->countAllResults();
+
         $tickets = $this->ticketModel->where('is_project', 1)
-                                     ->whereIn('status', ['pending', 'approved', 'processing'])
-                                     ->orderBy('submitted_at', 'DESC')
-                                     ->findAll();
-        
+            ->whereIn('status', ['pending', 'approved', 'processing'])
+            ->orderBy('submitted_at', 'DESC')
+            ->findAll($perPage, $offset);
+
         $tickets = $this->enrichTickets($tickets);
-        return $this->successResponse('Active projects retrieved.', ['projects' => $tickets]);
+        $payload = [
+            'projects'    => $tickets,
+            'total'       => $total,
+            'page'        => $page,
+            'per_page'    => $perPage,
+            'total_pages' => max(1, (int) ceil($total / $perPage)),
+        ];
+
+        try {
+            cache()->save($cacheKey, $payload, 60);
+        } catch (\Throwable $e) {
+            // non-fatal
+        }
+
+        return $this->successResponse('Active projects retrieved.', $payload);
     }
 
     public function getProjectArchives(): ResponseInterface
     {
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(200, (int) ($this->request->getGet('per_page') ?? 100)));
+        $offset  = ($page - 1) * $perPage;
+        $cacheKey = "public_projects_archived_{$page}_{$perPage}";
+
+        try {
+            $cached = cache()->get($cacheKey);
+            if (is_array($cached) && isset($cached['projects'])) {
+                return $this->successResponse('Archived projects retrieved.', $cached);
+            }
+        } catch (\Throwable $e) {
+            // fall through
+        }
+
+        $total = (int) $this->ticketModel->where('is_project', 1)
+            ->whereIn('status', ['resolved', 'closed', 'completed'])
+            ->countAllResults();
+
         $tickets = $this->ticketModel->where('is_project', 1)
-                                     ->whereIn('status', ['resolved', 'closed', 'completed'])
-                                     ->orderBy('completed_at', 'DESC')
-                                     ->findAll();
-        
+            ->whereIn('status', ['resolved', 'closed', 'completed'])
+            ->orderBy('completed_at', 'DESC')
+            ->findAll($perPage, $offset);
+
         $tickets = $this->enrichTickets($tickets);
-        return $this->successResponse('Archived projects retrieved.', ['projects' => $tickets]);
+        $payload = [
+            'projects'    => $tickets,
+            'total'       => $total,
+            'page'        => $page,
+            'per_page'    => $perPage,
+            'total_pages' => max(1, (int) ceil($total / $perPage)),
+        ];
+
+        try {
+            cache()->save($cacheKey, $payload, 60);
+        } catch (\Throwable $e) {
+            // non-fatal
+        }
+
+        return $this->successResponse('Archived projects retrieved.', $payload);
     }
 
     public function updateProject(string $ticketId): ResponseInterface
@@ -1019,6 +1132,13 @@ class TicketController extends BaseController
 
         $this->ticketModel->update($ticketId, $updateData);
         $this->logModel->logAction($ticketId, $userId, 'Project Updated', "Project details were updated.");
+
+        try {
+            cache()->delete('public_projects_active_1_100');
+            cache()->delete('public_projects_archived_1_100');
+        } catch (\Throwable $e) {
+            // non-fatal
+        }
 
         return $this->successResponse('Project updated successfully.', ['ticket_id' => $ticketId]);
     }

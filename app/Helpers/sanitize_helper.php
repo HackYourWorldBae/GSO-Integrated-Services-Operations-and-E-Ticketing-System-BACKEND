@@ -95,3 +95,35 @@ if (!function_exists('api_response')) {
         ];
     }
 }
+
+if (!function_exists('validate_strong_password')) {
+    /**
+     * Unified strong password policy:
+     * 8-64 characters, at least one uppercase letter, one lowercase letter, and one digit.
+     *
+     * @return string|null Error message when invalid, or null when valid.
+     */
+    function validate_strong_password(string $password): ?string
+    {
+        if ($password === '') {
+            return 'Password is required.';
+        }
+        if (strlen($password) < 8) {
+            return 'Password must be at least 8 characters long.';
+        }
+        if (strlen($password) > 64) {
+            return 'Password must not exceed 64 characters.';
+        }
+        if (!preg_match('/[A-Z]/', $password)) {
+            return 'Password must contain at least one capital letter (A-Z).';
+        }
+        if (!preg_match('/[a-z]/', $password)) {
+            return 'Password must contain at least one small letter (a-z).';
+        }
+        if (!preg_match('/[0-9]/', $password)) {
+            return 'Password must contain at least one number.';
+        }
+
+        return null;
+    }
+}

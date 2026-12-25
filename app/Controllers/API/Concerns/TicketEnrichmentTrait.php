@@ -433,11 +433,24 @@ trait TicketEnrichmentTrait
     }
 
     /**
+     * @var array<string, bool>
+     */
+    private static array $requiredMaterialsTableCache = [];
+
+    /**
      * Query ticket_required_materials and return a map keyed by ticket_id.
      */
     private function buildRequiredMaterialsMap(\CodeIgniter\Database\ConnectionInterface $db, array $ticketIds): array
     {
-        if (empty($ticketIds) || !$db->tableExists('ticket_required_materials')) {
+        if (empty($ticketIds)) {
+            return [];
+        }
+
+        $dbKey = (string) ($db->database ?? 'default') . ':ticket_required_materials';
+        if (!array_key_exists($dbKey, self::$requiredMaterialsTableCache)) {
+            self::$requiredMaterialsTableCache[$dbKey] = $db->tableExists('ticket_required_materials');
+        }
+        if (!self::$requiredMaterialsTableCache[$dbKey]) {
             return [];
         }
 
@@ -602,5 +615,182 @@ trait TicketEnrichmentTrait
         }
         
         return implode(', ', $formatted);
+    }
+
+    /**
+     * Strip internal staff documents (Job Order forms, material slips, accomplishment reports)
+     * from the requester's ticket attachments view.
+     *
+     * @param array<int, array<string, mixed>> $tickets
+     */
+    protected function filterRequesterAttachments(array &$tickets): void
+    {
+        $restrictedKeywords = [
+            'job order', 'job request form', 'joborder', 'work order',
+            'receipt slip', 'material slip', 'materials slip', 'accomplishment',
+        ];
+
+        foreach ($tickets as &$ticket) {
+            if (empty($ticket['attachments'])) {
+                continue;
+            }
+
+            $ticket['attachments'] = array_values(array_filter($ticket['attachments'], function ($att) use ($restrictedKeywords) {
+                $name = strtolower(str_replace(['-', '_'], ' ', (string) ($att['file_name'] ?? '')));
+                foreach ($restrictedKeywords as $keyword) {
+                    if (strpos($name, $keyword) !== false) {
+                        return false;
+                    }
+                }
+                return true;
+            }));
+        }
+        unset($ticket);
+    }
+
+    /**
+     * Safely release workers assigned to a ticket after completion/closure/feedback.
+     * Preserves on_leave/inactive/retired statuses, checks other active assignments,
+     * and resumes any emergency-preempted paused assignment.
+     */
+    protected function releaseWorkersAfterTicketClosure(string $ticketId, ?string $actorUserId = null): void
+    {
+        $db             = Database::connect();
+        $personnelModel = new \App\Models\PersonnelModel();
+        $logModel       = new \App\Models\TicketLogModel();
+
+        $assignments = $db->table('ticket_assignments')
+            ->where('ticket_id', $ticketId)
+            ->get()
+            ->getResultArray();
+
+        $personnelIds = array_values(array_unique(array_filter(array_column($assignments, 'personnel_id'))));
+        if (empty($personnelIds)) {
+            return;
+        }
+
+        // Bulk-load personnel records
+        $workerRows = $personnelModel->whereIn('id', $personnelIds)->findAll();
+        $workersMap = [];
+        foreach ($workerRows as $w) {
+            $workersMap[(string) $w['id']] = $w;
+        }
+
+        // Filter out workers who should keep their administrative status
+        $eligibleIds = [];
+        foreach ($personnelIds as $pid) {
+            $w = $workersMap[(string) $pid] ?? null;
+            if ($w && !in_array($w['status'], ['on_leave', 'inactive', 'retired'], true)) {
+                $eligibleIds[] = $pid;
+            }
+        }
+        if (empty($eligibleIds)) {
+            return;
+        }
+
+        // Bulk-load all other open assignments for eligible workers
+        $otherOpenRows = $db->table('ticket_assignments')
+            ->whereIn('personnel_id', $eligibleIds)
+            ->where('ticket_id !=', $ticketId)
+            ->where('completed_at IS NULL')
+            ->get()
+            ->getResultArray();
+
+        $otherByPersonnel = [];
+        $pausedIdsToResume = [];
+        $pausedTicketIds = [];
+        foreach ($otherOpenRows as $other) {
+            $otherByPersonnel[(string) $other['personnel_id']][] = $other;
+            if (($other['status'] ?? '') === 'paused') {
+                $pausedIdsToResume[] = $other['id'];
+                $pausedTicketIds[] = $other['ticket_id'];
+            }
+        }
+
+        $now = date('Y-m-d H:i:s');
+        if (!empty($pausedIdsToResume)) {
+            $db->table('ticket_assignments')
+                ->whereIn('id', array_values(array_unique($pausedIdsToResume)))
+                ->update(['status' => 'active']);
+        }
+
+        // Resume any tickets that no longer have paused assignments
+        if (!empty($pausedTicketIds)) {
+            $uniquePausedTickets = array_values(array_unique($pausedTicketIds));
+            $stillPausedRows = $db->table('ticket_assignments')
+                ->select('ticket_id')
+                ->whereIn('ticket_id', $uniquePausedTickets)
+                ->where('status', 'paused')
+                ->where('completed_at IS NULL')
+                ->groupBy('ticket_id')
+                ->get()
+                ->getResultArray();
+            $stillPausedSet = array_flip(array_column($stillPausedRows, 'ticket_id'));
+
+            $ticketsToResume = [];
+            foreach ($uniquePausedTickets as $ptId) {
+                if (!isset($stillPausedSet[$ptId])) {
+                    $ticketsToResume[] = $ptId;
+                }
+            }
+
+            if (!empty($ticketsToResume)) {
+                $preemptedRows = $db->table('tickets')
+                    ->select('id')
+                    ->whereIn('id', $ticketsToResume)
+                    ->where('status_label', 'Paused (Emergency Preempted)')
+                    ->get()
+                    ->getResultArray();
+                $preemptedIds = array_column($preemptedRows, 'id');
+
+                if (!empty($preemptedIds)) {
+                    $db->table('tickets')
+                        ->whereIn('id', $preemptedIds)
+                        ->update([
+                            'status_label' => 'Job Started',
+                            'updated_at'   => $now,
+                        ]);
+
+                    foreach ($preemptedIds as $resumedTid) {
+                        $logModel->logAction(
+                            $resumedTid,
+                            $actorUserId,
+                            'Status Changed',
+                            "Work resumed from emergency preemption as personnel returned from completed Ticket #{$ticketId}."
+                        );
+                    }
+                }
+            }
+        }
+
+        // Batch-update personnel statuses (working vs available)
+        $workingIds = [];
+        $availableIds = [];
+        foreach ($eligibleIds as $pid) {
+            $hasRunning = false;
+            foreach ($otherByPersonnel[(string) $pid] ?? [] as $other) {
+                $st = $other['status'] ?? '';
+                if ($st === 'paused' || $st === 'active') {
+                    $hasRunning = true;
+                    break;
+                }
+            }
+            if ($hasRunning) {
+                $workingIds[] = $pid;
+            } else {
+                $availableIds[] = $pid;
+            }
+        }
+
+        if (!empty($workingIds)) {
+            $db->table('personnel')
+                ->whereIn('id', $workingIds)
+                ->update(['status' => 'working', 'updated_at' => $now]);
+        }
+        if (!empty($availableIds)) {
+            $db->table('personnel')
+                ->whereIn('id', $availableIds)
+                ->update(['status' => 'available', 'updated_at' => $now]);
+        }
     }
 }

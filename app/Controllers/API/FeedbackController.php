@@ -21,6 +21,8 @@ use Config\Database;
  */
 class FeedbackController extends BaseController
 {
+    use Concerns\TicketEnrichmentTrait;
+
     private TicketFeedbackModel $feedbackModel;
     private TicketModel $ticketModel;
     private TicketLogModel $logModel;
@@ -95,7 +97,10 @@ class FeedbackController extends BaseController
             return $this->errorResponse('Invalid completion_status value.');
         }
 
-        $ratings = [];
+        $ratings = [
+            'courtesy_rating'    => 0,
+            'cleanliness_rating' => 0,
+        ];
         foreach ($ratingFields as $field) {
             $val = (int) ($body[$field] ?? 0);
             if ($completionStatus !== 'not-completed') {
@@ -106,6 +111,15 @@ class FeedbackController extends BaseController
                 $val = 0; // Not completed implies no star rating
             }
             $ratings[$field] = $val;
+        }
+        // Preserve explicitly submitted optional dimensions (clamped 0-5)
+        foreach (['courtesy_rating', 'cleanliness_rating'] as $optField) {
+            if (isset($body[$optField]) && $completionStatus !== 'not-completed') {
+                $optVal = (int) $body[$optField];
+                if ($optVal >= 1 && $optVal <= 5) {
+                    $ratings[$optField] = $optVal;
+                }
+            }
         }
 
         $db = Database::connect();
@@ -175,25 +189,13 @@ class FeedbackController extends BaseController
             $updateTicket['verified_by_user_id'] = $userId;
             $updateTicket['verified_at']         = date('Y-m-d H:i:s');
 
-            // Complete any active assignments and free worker
+            // Complete any active assignments and safely release workers
             $db->table('ticket_assignments')
                ->where('ticket_id', $ticketId)
                ->where('completed_at IS NULL')
                ->update(['completed_at' => date('Y-m-d H:i:s'), 'status' => 'completed']);
 
-            $assignments = $db->table('ticket_assignments')->where('ticket_id', $ticketId)->get()->getResultArray();
-            $personnelModel = new \App\Models\PersonnelModel();
-            foreach ($assignments as $a) {
-                if (!empty($a['personnel_id'])) {
-                    $worker = $personnelModel->find($a['personnel_id']);
-                    if ($worker && $worker['status'] !== 'on_leave') {
-                        $personnelModel->update($a['personnel_id'], [
-                            'status'     => 'available',
-                            'updated_at' => date('Y-m-d H:i:s'),
-                        ]);
-                    }
-                }
-            }
+            $this->releaseWorkersAfterTicketClosure($ticketId, $userId);
         }
 
         $this->ticketModel->update($ticketId, $updateTicket);
@@ -230,6 +232,12 @@ class FeedbackController extends BaseController
         $ticket = $this->ticketModel->find($ticketId);
         if (!$ticket) {
             return $this->notFoundResponse('Ticket');
+        }
+
+        $currentUserId = $this->currentUserId();
+        $isOwner       = (string) ($ticket['user_id'] ?? '') === (string) $currentUserId;
+        if (!$isOwner && $this->assertTicketAccess($ticket) !== null) {
+            return $this->forbiddenResponse('You do not have permission to view feedback for this ticket.');
         }
 
         $feedback = $this->feedbackModel->getByTicket($ticketId);

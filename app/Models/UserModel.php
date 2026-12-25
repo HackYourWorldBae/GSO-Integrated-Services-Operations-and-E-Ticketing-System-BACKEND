@@ -497,6 +497,7 @@ class UserModel extends Model
         $sixMonthsAgoTime = strtotime('-6 months');
 
         foreach ($users as &$u) {
+            unset($u['password_hash']);
             $u['is_verified'] = (int) ($u['is_verified'] ?? 0);
             $u['failed_login_attempts'] = (int) ($u['failed_login_attempts'] ?? 0);
             $u['request_count'] = (int) ($u['request_count'] ?? 0);
@@ -718,25 +719,53 @@ class UserModel extends Model
     }
 
     /**
-     * Aggregate system-wide user counts for Superadmin dashboard.
+     * Aggregate system-wide user counts for Superadmin dashboard in a single GROUP BY query.
      */
     public function getSystemUserStats(): array
     {
         $db = \Config\Database::connect();
-        $totalUsers = $db->table('users')->countAllResults();
-        $activeUsers = $db->table('users')->where('status', 'Active')->countAllResults();
-        $pendingUsers = $db->table('users')->where('status', 'Pending')->countAllResults();
-        $suspendedUsers = $db->table('users')->where('status', 'Suspended')->countAllResults();
-        $archivedUsers = $db->table('users')->where('status', 'Archived')->countAllResults();
+        $rows = $db->table('users')
+            ->select('status, role, COUNT(*) AS cnt')
+            ->groupBy('status, role')
+            ->get()
+            ->getResultArray();
 
-        // Role breakdown
-        $roles = ['superadmin', 'admin', 'staff', 'director', 'worker', 'employee', 'student'];
-        $roleBreakdown = [];
-        foreach ($roles as $r) {
-            if ($r === 'worker') {
-                $roleBreakdown[$r] = $db->table('users')->whereIn('role', ['worker', 'personnel'])->countAllResults();
-            } else {
-                $roleBreakdown[$r] = $db->table('users')->where('role', $r)->countAllResults();
+        $totalUsers     = 0;
+        $activeUsers    = 0;
+        $pendingUsers   = 0;
+        $suspendedUsers = 0;
+        $archivedUsers  = 0;
+
+        $roleBreakdown = [
+            'superadmin' => 0,
+            'admin'      => 0,
+            'staff'      => 0,
+            'director'   => 0,
+            'worker'     => 0,
+            'employee'   => 0,
+            'student'    => 0,
+        ];
+
+        foreach ($rows as $row) {
+            $cnt    = (int) ($row['cnt'] ?? 0);
+            $status = (string) ($row['status'] ?? '');
+            $role   = strtolower((string) ($row['role'] ?? ''));
+
+            $totalUsers += $cnt;
+            if ($status === 'Active') {
+                $activeUsers += $cnt;
+            } elseif ($status === 'Pending') {
+                $pendingUsers += $cnt;
+            } elseif ($status === 'Suspended') {
+                $suspendedUsers += $cnt;
+            } elseif ($status === 'Archived') {
+                $archivedUsers += $cnt;
+            }
+
+            if ($role === 'worker' || $role === 'personnel') {
+                $roleBreakdown['worker'] += $cnt;
+            } elseif (array_key_exists($role, $roleBreakdown)) {
+                $roleBreakdown[$role] += $cnt;
             }
         }
 

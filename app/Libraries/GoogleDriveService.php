@@ -131,8 +131,7 @@ class GoogleDriveService
      */
     private function initializeServiceAccountClient(?string $credentialsJson): void
     {
-        $customPath  = $this->settingModel->getSetting('google_drive_credentials_path');
-        $defaultPath = WRITEPATH . 'google_service_account.json';
+        $customPath = $this->settingModel->getSetting('google_drive_credentials_path');
 
         $client = new GoogleClient();
         $client->setApplicationName('GSO E-Ticketing System Backup');
@@ -150,9 +149,6 @@ class GoogleDriveService
         } elseif (!empty($customPath) && file_exists($customPath)) {
             $client->setAuthConfig($customPath);
             $authConfig = json_decode(file_get_contents($customPath), true);
-        } elseif (file_exists($defaultPath)) {
-            $client->setAuthConfig($defaultPath);
-            $authConfig = json_decode(file_get_contents($defaultPath), true);
         } else {
             $this->initError = 'Google Drive credentials not found. Configure OAuth 2.0 or Service Account in Drive Settings.';
             return;
@@ -367,10 +363,12 @@ class GoogleDriveService
         try {
             $parentId = $parentFolderId ?: $this->folderId;
 
-            // Search for existing subfolder under parent
-            $query = "mimeType = 'application/vnd.google-apps.folder' and name = '{$folderName}' and trashed = false";
+            // Search for existing subfolder under parent (escape query literals)
+            $safeFolderName = str_replace(['\\', "'"], ['\\\\', "\\'"], $folderName);
+            $query = "mimeType = 'application/vnd.google-apps.folder' and name = '{$safeFolderName}' and trashed = false";
             if (!empty($parentId)) {
-                $query .= " and '{$parentId}' in parents";
+                $safeParentId = str_replace(['\\', "'"], ['\\\\', "\\'"], $parentId);
+                $query .= " and '{$safeParentId}' in parents";
             }
 
             $optParams = [
@@ -468,20 +466,88 @@ class GoogleDriveService
             }
 
             $fileMetadata = new DriveFile($fileMetadataProps);
-            $content      = file_get_contents($localFilePath);
+            $fileSize     = filesize($localFilePath);
+            $chunkSize    = 5 * 1024 * 1024; // 5 MB resumable chunks (prevents whole-ZIP RAM buffering)
 
-            $uploadedFile = $this->service->files->create($fileMetadata, [
-                'data'              => $content,
-                'mimeType'          => $mimeType,
-                'uploadType'        => 'multipart',
-                'fields'            => 'id, webViewLink, webContentLink, size',
-                'supportsAllDrives' => true,
-            ]);
+            if ($this->client === null) {
+                $uploadedFile = $this->service->files->create($fileMetadata, [
+                    'data'              => file_get_contents($localFilePath),
+                    'mimeType'          => $mimeType,
+                    'uploadType'        => 'multipart',
+                    'fields'            => 'id, webViewLink, webContentLink, size',
+                    'supportsAllDrives' => true,
+                ]);
+                return [
+                    'success'  => true,
+                    'file_id'  => $uploadedFile->id,
+                    'web_link' => $uploadedFile->webViewLink ?? null,
+                    'error'    => null,
+                ];
+            }
+
+            $handle = fopen($localFilePath, 'rb');
+            if ($handle === false) {
+                return [
+                    'success'  => false,
+                    'file_id'  => null,
+                    'web_link' => null,
+                    'error'    => "Could not open local file for streaming upload: {$localFilePath}",
+                ];
+            }
+
+            $this->client->setDefer(true);
+            try {
+                $request = $this->service->files->create($fileMetadata, [
+                    'mimeType'          => $mimeType,
+                    'uploadType'        => 'resumable',
+                    'fields'            => 'id, webViewLink, webContentLink, size',
+                    'supportsAllDrives' => true,
+                ]);
+
+                if ($request instanceof DriveFile) {
+                    $status = $request;
+                } else {
+                    $media = new \Google\Http\MediaFileUpload(
+                        $this->client,
+                        $request,
+                        $mimeType,
+                        null,
+                        true,
+                        $chunkSize
+                    );
+                    $media->setFileSize($fileSize !== false ? $fileSize : 0);
+
+                    $status = false;
+                    while (!$status && !feof($handle)) {
+                        $chunk = fread($handle, $chunkSize);
+                        if ($chunk === false) {
+                            throw new \RuntimeException('Failed reading backup archive chunk from disk.');
+                        }
+                        $status = $media->nextChunk($chunk);
+                    }
+
+                    if ($fileSize === 0 && !$status) {
+                        $status = $media->nextChunk('');
+                    }
+                }
+            } finally {
+                $this->client->setDefer(false);
+                fclose($handle);
+            }
+
+            if (!$status || empty($status->id)) {
+                return [
+                    'success'  => false,
+                    'file_id'  => null,
+                    'web_link' => null,
+                    'error'    => 'Resumable upload completed without returning a Drive file ID.',
+                ];
+            }
 
             return [
                 'success'  => true,
-                'file_id'  => $uploadedFile->id,
-                'web_link' => $uploadedFile->webViewLink,
+                'file_id'  => $status->id,
+                'web_link' => $status->webViewLink ?? null,
                 'error'    => null,
             ];
         } catch (Throwable $e) {
@@ -495,7 +561,7 @@ class GoogleDriveService
     }
 
     /**
-     * Download a file from Google Drive to local storage.
+     * Download a file from Google Drive to local storage using streaming 1 MB chunks.
      *
      * @param string $driveFileId The Google Drive file ID
      * @param string $destinationPath Absolute local path where file will be written
@@ -512,24 +578,45 @@ class GoogleDriveService
         }
 
         try {
-            $response = $this->service->files->get($driveFileId, [
-                'alt'               => 'media',
-                'supportsAllDrives' => true,
-            ]);
-            $fileContent = $response->getBody()->getContents();
-
             $destDir = dirname($destinationPath);
             if (!is_dir($destDir)) {
                 mkdir($destDir, 0755, true);
             }
 
-            $written = file_put_contents($destinationPath, $fileContent);
-            if ($written === false) {
+            $response = $this->service->files->get($driveFileId, [
+                'alt'               => 'media',
+                'supportsAllDrives' => true,
+            ]);
+            $body = $response->getBody();
+
+            $destHandle = fopen($destinationPath, 'wb');
+            if ($destHandle === false) {
                 return [
                     'success' => false,
                     'bytes'   => 0,
-                    'error'   => 'Failed writing Google Drive file to disk.',
+                    'error'   => "Failed to open destination file for writing: {$destinationPath}",
                 ];
+            }
+
+            $written = 0;
+            try {
+                while (!$body->eof()) {
+                    $chunk = $body->read(1024 * 1024); // 1 MB stream buffer
+                    if ($chunk === '') {
+                        break;
+                    }
+                    $bytes = fwrite($destHandle, $chunk);
+                    if ($bytes === false) {
+                        return [
+                            'success' => false,
+                            'bytes'   => $written,
+                            'error'   => "Failed to write chunk to destination: {$destinationPath}",
+                        ];
+                    }
+                    $written += $bytes;
+                }
+            } finally {
+                fclose($destHandle);
             }
 
             return [

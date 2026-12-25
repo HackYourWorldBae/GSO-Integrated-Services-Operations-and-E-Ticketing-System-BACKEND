@@ -164,19 +164,19 @@ class DispatchController extends BaseController
 
         // Auto-heal unlinked personnel record if a matching worker user exists
         if (empty($worker['user_id'])) {
-            $userModel = new \App\Models\UserModel();
-            $workerName = trim($worker['name']);
-            $db = \Config\Database::connect();
-            $matchedUser = $userModel->groupStart()
-                ->where('role', 'worker')
-                ->orWhere('role', 'personnel')
-                ->orWhere('role', 'staff')
-            ->groupEnd()
-            ->groupStart()
-                ->where("CONCAT(TRIM(first_name), ' ', TRIM(last_name))", $workerName)
-                ->orWhere("REPLACE(LOWER(CONCAT(first_name, last_name)), ' ', '') = REPLACE(LOWER(" . $db->escape($workerName) . "), ' ', '')", null, false)
-            ->groupEnd()
-            ->first();
+            $workerName     = trim((string) $worker['name']);
+            $normalizedName = strtolower(str_replace(' ', '', $workerName));
+            $db             = \Config\Database::connect();
+            $matchedUser    = $db->query(
+                "SELECT * FROM users
+                 WHERE role IN ('worker', 'personnel', 'staff')
+                   AND (
+                       CONCAT(TRIM(first_name), ' ', TRIM(last_name)) = ?
+                       OR REPLACE(LOWER(CONCAT(first_name, last_name)), ' ', '') = ?
+                   )
+                 LIMIT 1",
+                [$workerName, $normalizedName]
+            )->getRowArray();
 
             if ($matchedUser) {
                 try {
@@ -187,20 +187,13 @@ class DispatchController extends BaseController
                     $worker['user_id'] = $matchedUser['id'];
 
                     // Also bind any duplicate personnel records for this worker
-                    $db->table('personnel')
-                        ->where('unit_id', (int) $worker['unit_id'])
-                        ->groupStart()
-                            ->where('name', $workerName)
-                            ->orWhere("REPLACE(LOWER(name), ' ', '') = REPLACE(LOWER(" . $db->escape($workerName) . "), ' ', '')", null, false)
-                        ->groupEnd()
-                        ->groupStart()
-                            ->where('user_id IS NULL')
-                            ->orWhere('user_id', '')
-                        ->groupEnd()
-                        ->update([
-                            'user_id'    => $matchedUser['id'],
-                            'updated_at' => date('Y-m-d H:i:s'),
-                        ]);
+                    $db->query(
+                        "UPDATE personnel SET user_id = ?, updated_at = ?
+                         WHERE unit_id = ?
+                           AND (name = ? OR REPLACE(LOWER(name), ' ', '') = ?)
+                           AND (user_id IS NULL OR user_id = '')",
+                        [$matchedUser['id'], date('Y-m-d H:i:s'), (int) $worker['unit_id'], $workerName, $normalizedName]
+                    );
                 } catch (\Throwable $ignored) {
                 }
             }
@@ -256,7 +249,19 @@ class DispatchController extends BaseController
         }
         $workingDays = !empty($body['working_days']) ? min(31, max(1, (int) $body['working_days'])) : 3;
 
-        $baseDate = new \DateTime($implementationDate);
+        try {
+            $parsedImpl = \DateTime::createFromFormat('Y-m-d', $implementationDate);
+            if ($parsedImpl === false || $parsedImpl->format('Y-m-d') !== $implementationDate) {
+                $parsedImpl = new \DateTime($implementationDate);
+            }
+            $baseDate = $parsedImpl;
+        } catch (\Throwable $e) {
+            return $this->errorResponse(
+                'Invalid implementation_date format. Use YYYY-MM-DD.',
+                ['implementation_date' => ['Invalid date format.']],
+                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
         $targetCompletionDate = \App\Libraries\WorkCalendar::addWorkingDays($baseDate, $workingDays)->format('Y-m-d H:i:s');
 
         // Emergency & Priority Preemption
@@ -321,6 +326,42 @@ class DispatchController extends BaseController
                         // Rule: Only extend if ALL personnel assigned to this ticket are dispatched to emergency (or unavailable).
                         $activeRemainingCount = 0;
 
+                        // Bulk-load co-workers and their open emergency/this-ticket assignments to avoid N+1 queries
+                        $coWorkerIds = [];
+                        foreach ($allTicketAssignments as $tAss) {
+                            $cwId = $tAss['personnel_id'];
+                            if ((string) $cwId !== (string) $personnelId && !empty($cwId)) {
+                                $coWorkerIds[] = $cwId;
+                            }
+                        }
+                        $coWorkerIds = array_values(array_unique($coWorkerIds));
+
+                        $coWorkerMap = [];
+                        $onThisEmergencySet = [];
+                        $hasOtherEmergencySet = [];
+
+                        if (!empty($coWorkerIds)) {
+                            $coWorkerRows = $this->personnelModel->whereIn('id', $coWorkerIds)->findAll();
+                            foreach ($coWorkerRows as $cwr) {
+                                $coWorkerMap[(string) $cwr['id']] = $cwr;
+                            }
+
+                            $cwAssignments = $db->table('ticket_assignments')
+                                ->select('personnel_id, ticket_id, is_emergency')
+                                ->whereIn('personnel_id', $coWorkerIds)
+                                ->where('completed_at IS NULL')
+                                ->get()->getResultArray();
+                            foreach ($cwAssignments as $cwa) {
+                                $cwaPid = (string) $cwa['personnel_id'];
+                                if ((string) $cwa['ticket_id'] === (string) $ticketId) {
+                                    $onThisEmergencySet[$cwaPid] = true;
+                                }
+                                if (!empty($cwa['is_emergency'])) {
+                                    $hasOtherEmergencySet[$cwaPid] = true;
+                                }
+                            }
+                        }
+
                         foreach ($allTicketAssignments as $tAss) {
                             $assignedWorkerId = $tAss['personnel_id'];
 
@@ -329,21 +370,11 @@ class DispatchController extends BaseController
                                 continue;
                             }
 
-                            // Check if other worker is assigned to THIS emergency ticket $ticketId
-                            $isAlsoOnThisEmergency = $db->table('ticket_assignments')
-                                ->where('personnel_id', $assignedWorkerId)
-                                ->where('ticket_id', $ticketId)
-                                ->where('completed_at IS NULL')
-                                ->countAllResults() > 0;
+                            $cwKey = (string) $assignedWorkerId;
+                            $isAlsoOnThisEmergency = !empty($onThisEmergencySet[$cwKey]);
+                            $hasOtherEmergency     = !empty($hasOtherEmergencySet[$cwKey]);
 
-                            // Check if other worker has another active emergency assignment
-                            $hasOtherEmergency = $db->table('ticket_assignments')
-                                ->where('personnel_id', $assignedWorkerId)
-                                ->where('is_emergency', 1)
-                                ->where('completed_at IS NULL')
-                                ->countAllResults() > 0;
-
-                            $otherWorkerObj = $this->personnelModel->find($assignedWorkerId);
+                            $otherWorkerObj = $coWorkerMap[$cwKey] ?? null;
                             $otherWorkerStatus = $otherWorkerObj['status'] ?? 'available';
                             $isOnLeave = in_array($otherWorkerStatus, ['on_leave', 'On Leave'], true);
                             $isAlreadyPaused = ($tAss['status'] === 'paused');
@@ -556,7 +587,7 @@ class DispatchController extends BaseController
             log_message('error', '[DispatchController::assign] Transaction rolled back due to error: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
 
             return $this->errorResponse(
-                'Dispatch operation failed and all changes were rolled back: ' . $e->getMessage(),
+                'Dispatch operation failed and all changes were rolled back.',
                 [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );
@@ -666,6 +697,9 @@ class DispatchController extends BaseController
             return $this->errorResponse('materials array is required.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
+        $db = \Config\Database::connect();
+        $db->transStart();
+
         $totalCost = 0.0;
         foreach ($materials as $mat) {
             $name = sanitize_string($mat['name'] ?? $mat['material_name'] ?? '');
@@ -698,6 +732,12 @@ class DispatchController extends BaseController
 
         $this->logModel->logAction($assignment['ticket_id'], $this->currentUserId(), 'Materials Added', count($materials) . ' material(s) listed. Total: ₱' . number_format($totalCost, 2));
 
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to save materials.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
         return $this->successResponse('Materials added.', [
             'assignment_id' => $assignmentId,
             'ticket_id'     => $assignment['ticket_id'],
@@ -728,8 +768,25 @@ class DispatchController extends BaseController
         $ticket = $this->ticketModel->find($ticketId);
         if (!$ticket) return $this->notFoundResponse('Ticket');
 
-        if ($forbidden = $this->assertTicketAccess($ticket)) {
+        if ($role === 'worker') {
+            if (!$this->isWorkerAssignedToTicket($ticketId, (string) $this->currentUserId())) {
+                return $this->forbiddenResponse('You can only start jobs assigned to you.');
+            }
+        } elseif ($forbidden = $this->assertTicketAccess($ticket)) {
             return $forbidden;
+        }
+
+        if (!empty($ticket['is_archived'])) {
+            return $this->errorResponse('Cannot start an archived ticket.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        if (!in_array($ticket['status'] ?? '', ['approved', 'processing'], true)) {
+            return $this->errorResponse("Cannot start job for ticket in status '{$ticket['status']}'.", [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $borrowingModel = new \App\Models\BorrowingRequestModel();
+        if ($borrowingModel->hasBorrowingRequest($ticketId)) {
+            return $this->errorResponse('Borrowing requests cannot be started as field jobs.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
         // Only the requesting (primary) unit may start a collab ticket early.
@@ -744,36 +801,50 @@ class DispatchController extends BaseController
             }
         }
 
+        $assignments = $this->assignmentModel->getByTicket($ticketId);
+        if (empty($assignments)) {
+            return $this->errorResponse('Cannot start a job without assigned personnel.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $now          = date('Y-m-d H:i:s');
+        $today        = date('Y-m-d');
         $workerStatus = 'working';
         $statusLabel  = 'Job Started';
 
-        // Set ticket step to 5 (Job Started)
+        $db = \Config\Database::connect();
+        $db->transStart();
+
+        // Set ticket status to processing and step to 5 (Job Started)
         $this->ticketModel->update($ticketId, [
-            'status_label' => $statusLabel,
-            'current_step' => 5,
-            'project_actual_start' => date('Y-m-d H:i:s'),
-            'updated_at'   => date('Y-m-d H:i:s'),
+            'status'               => 'processing',
+            'status_label'         => $statusLabel,
+            'current_step'         => 5,
+            'project_actual_start' => $today,
+            'updated_at'           => $now,
         ]);
 
-        // Find all assignments for this ticket, update personnel status,
-        // and stamp dispatched_at & implementation_date so the frontend can compute accurate job duration.
-        $assignments = $this->assignmentModel->getByTicket($ticketId);
+        // Update personnel status and stamp dispatched_at (full datetime) & implementation_date (Y-m-d)
         foreach ($assignments as $assignment) {
             if (!empty($assignment['personnel_id'])) {
                 $this->personnelModel->update($assignment['personnel_id'], [
                     'status'     => $workerStatus,
-                    'updated_at' => date('Y-m-d H:i:s'),
+                    'updated_at' => $now,
                 ]);
             }
 
-            // Record the actual start time for duration tracking and update implementation_date
             $this->assignmentModel->update($assignment['id'], [
-                'dispatched_at'       => date('Y-m-d H:i:s'),
-                'implementation_date' => date('Y-m-d H:i:s'),
+                'dispatched_at'       => $now,
+                'implementation_date' => $today,
             ]);
         }
 
-        $this->logModel->logAction($ticketId, $this->currentUserId(), 'Job Started', "Admin actively started the job.");
+        $this->logModel->logAction($ticketId, $this->currentUserId(), 'Job Started', "Job actively started.");
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to start job.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         return $this->successResponse('Job started successfully.');
     }

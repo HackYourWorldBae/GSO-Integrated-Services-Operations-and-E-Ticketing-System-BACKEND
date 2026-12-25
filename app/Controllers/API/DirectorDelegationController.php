@@ -49,7 +49,7 @@ class DirectorDelegationController extends BaseController
 
         $jwtPayload = RequestContext::getJwtPayload();
         $actualRole = $currentUser['role'] ?? null;
-        $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || (!empty($jwtPayload['original_role']) && $jwtPayload['original_role'] === 'director');
+        $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || in_array($jwtPayload['original_role'] ?? '', ['director', 'superadmin'], true);
 
         if (!$isDirector) {
             return $this->forbiddenResponse('Only the Executive Director can access unit head delegation controls.');
@@ -129,11 +129,16 @@ class DirectorDelegationController extends BaseController
 
             $jwtPayload = RequestContext::getJwtPayload();
             $actualRole = $currentUser['role'] ?? null;
-            $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || (!empty($jwtPayload['original_role']) && $jwtPayload['original_role'] === 'director');
+            $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || in_array($jwtPayload['original_role'] ?? '', ['director', 'superadmin'], true);
 
             if (!$isDirector) {
                 return $this->forbiddenResponse('Only the Executive Director can assume unit head coverage.');
             }
+
+            $originalRole = in_array($actualRole, ['director', 'superadmin'], true)
+                ? $actualRole
+                : ($jwtPayload['original_role'] ?? 'director');
+            $actorLabel = $originalRole === 'superadmin' ? 'Superadmin' : 'Executive Director';
 
             $body = $this->request->getJSON(true) ?? [];
             $unitCode = strtoupper(trim((string) ($body['unit_code'] ?? '')));
@@ -169,7 +174,7 @@ class DirectorDelegationController extends BaseController
             foreach ($headUsers as $h) {
                 try {
                     if ($this->userSessionModel->hasActiveSession($h['id'])) {
-                        $this->userSessionModel->terminateSession($h['id']);
+                        $this->userSessionModel->destroyUserSession($h['id']);
                         $terminatedSessionsCount++;
 
                         $this->activityLogModel->logEvent([
@@ -177,10 +182,10 @@ class DirectorDelegationController extends BaseController
                             'severity'       => 'warning',
                             'actor_id'       => $currentUser['id'],
                             'target_user_id' => $h['id'],
-                            'details'        => "Session for Unit Head {$h['email']} invalidated because Executive Director assumed acting leadership for {$unitCode}.",
+                            'details'        => "Session for Unit Head {$h['email']} invalidated because {$actorLabel} assumed acting leadership for {$unitCode}.",
                             'metadata'       => [
                                 'unit_code'    => $unitCode,
-                                'acting_actor' => 'director',
+                                'acting_actor' => $originalRole,
                             ],
                         ]);
                     }
@@ -199,7 +204,7 @@ class DirectorDelegationController extends BaseController
                 'role'             => 'admin',
                 'unit_id'          => $targetUnitId,
                 'is_acting_head'   => true,
-                'original_role'    => 'director',
+                'original_role'    => $originalRole,
                 'acting_unit_code' => $unitCode,
                 'acting_unit_name' => $targetUnitName,
                 'sid'              => $sessionId,
@@ -229,7 +234,7 @@ class DirectorDelegationController extends BaseController
             ]);
 
             $expiresIn = $this->jwt->getExpiresIn();
-            $isSecure  = $this->request->isSecure();
+            $isSecure  = $this->isSecureRequest();
             $this->response->setCookie([
                 'name'     => 'gso_jwt_token',
                 'value'    => $accessToken,
@@ -245,7 +250,7 @@ class DirectorDelegationController extends BaseController
             $safeUser['role']             = 'admin';
             $safeUser['unit_id']          = $targetUnitId;
             $safeUser['is_acting_head']   = true;
-            $safeUser['original_role']    = 'director';
+            $safeUser['original_role']    = $originalRole;
             $safeUser['acting_unit_code'] = $unitCode;
             $safeUser['acting_unit_name'] = $targetUnitName;
 
@@ -267,7 +272,7 @@ class DirectorDelegationController extends BaseController
         } catch (\Throwable $e) {
             log_message('error', '[DirectorDelegationController::assumeUnitHead] Fatal exception: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
             return $this->errorResponse(
-                'An error occurred while switching to unit head coverage: ' . $e->getMessage(),
+                'An error occurred while switching to unit head coverage.',
                 [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );
@@ -290,11 +295,17 @@ class DirectorDelegationController extends BaseController
 
             $jwtPayload = RequestContext::getJwtPayload();
             $actualRole = $currentUser['role'] ?? null;
-            $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || (!empty($jwtPayload['original_role']) && $jwtPayload['original_role'] === 'director');
+            $isDirector = in_array($actualRole, ['director', 'superadmin'], true) || in_array($jwtPayload['original_role'] ?? '', ['director', 'superadmin'], true);
 
             if (!$isDirector) {
                 return $this->forbiddenResponse('Only the Executive Director can revert to Director dashboard.');
             }
+
+            $restoredRole = in_array($actualRole, ['director', 'superadmin'], true)
+                ? $actualRole
+                : ($jwtPayload['original_role'] ?? 'director');
+            $restoredLabel = $restoredRole === 'superadmin' ? 'Superadmin' : 'Executive Director';
+            $redirectUrl   = $restoredRole === 'superadmin' ? '/superadmin/dashboard' : '/director/dashboard';
 
             $actingUnit = $jwtPayload['acting_unit_code'] ?? 'Sub-Unit';
             $directorName = trim(($currentUser['first_name'] ?? '') . ' ' . ($currentUser['last_name'] ?? ''));
@@ -309,7 +320,7 @@ class DirectorDelegationController extends BaseController
 
             $tokenPayload = [
                 'id'      => $currentUser['id'],
-                'role'    => 'director',
+                'role'    => $restoredRole,
                 'unit_id' => null,
                 'sid'     => $sessionId,
             ];
@@ -322,7 +333,7 @@ class DirectorDelegationController extends BaseController
                 'severity'       => 'info',
                 'actor_id'       => $currentUser['id'],
                 'target_user_id' => $currentUser['id'],
-                'details'        => "Director {$directorName} concluded acting coverage for {$actingUnit} and returned to Executive Director dashboard.",
+                'details'        => "{$restoredLabel} {$directorName} concluded acting coverage for {$actingUnit} and returned to {$restoredLabel} dashboard.",
                 'metadata'       => [
                     'reverted_from_unit' => $actingUnit,
                 ],
@@ -331,7 +342,7 @@ class DirectorDelegationController extends BaseController
             ]);
 
             $expiresIn = $this->jwt->getExpiresIn();
-            $isSecure  = $this->request->isSecure();
+            $isSecure  = $this->isSecureRequest();
             $this->response->setCookie([
                 'name'     => 'gso_jwt_token',
                 'value'    => $accessToken,
@@ -344,7 +355,7 @@ class DirectorDelegationController extends BaseController
             ]);
 
             $safeUser = $this->userModel->getSafeUser($currentUser['id']) ?? $currentUser;
-            $safeUser['role']             = 'director';
+            $safeUser['role']             = $restoredRole;
             $safeUser['unit_id']          = null;
             $safeUser['is_acting_head']   = false;
             $safeUser['original_role']    = null;
@@ -353,23 +364,23 @@ class DirectorDelegationController extends BaseController
 
             $rolePermissionModel = new RolePermissionModel();
             try {
-                $safeUser['permissions'] = $rolePermissionModel->getPermissionsForRole('director') ?: [];
+                $safeUser['permissions'] = $rolePermissionModel->getPermissionsForRole($restoredRole) ?: [];
             } catch (\Throwable $e) {
                 $safeUser['permissions'] = ['tickets.view_all', 'reports.view'];
             }
 
-            return $this->successResponse('Successfully returned to Director Dashboard.', [
+            return $this->successResponse("Successfully returned to {$restoredLabel} Dashboard.", [
                 'access_token'  => $accessToken,
                 'refresh_token' => $refreshToken,
                 'token_type'    => 'Bearer',
                 'expires_in'    => $expiresIn,
                 'user'          => $safeUser,
-                'redirect_url'  => '/director/dashboard',
+                'redirect_url'  => $redirectUrl,
             ]);
         } catch (\Throwable $e) {
             log_message('error', '[DirectorDelegationController::revertUnitHead] Fatal exception: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
             return $this->errorResponse(
-                'An error occurred while returning to Director dashboard: ' . $e->getMessage(),
+                'An error occurred while returning to Director dashboard.',
                 [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );

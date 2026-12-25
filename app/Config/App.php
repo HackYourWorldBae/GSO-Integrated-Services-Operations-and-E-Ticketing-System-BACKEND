@@ -31,6 +31,45 @@ class App extends BaseConfig
      */
     public array $allowedHostnames = [];
 
+    public function __construct()
+    {
+        parent::__construct();
+
+        $hosts = [];
+        $parsedHost = parse_url((string) env('app.baseURL', $this->baseURL), PHP_URL_HOST);
+        if (!empty($parsedHost)) {
+            $hosts[] = strtolower($parsedHost);
+        }
+
+        $envHosts = (string) env('APP_ALLOWED_HOSTNAMES', '');
+        if ($envHosts !== '') {
+            foreach (explode(',', $envHosts) as $host) {
+                $clean = strtolower(trim($host));
+                if ($clean !== '' && !in_array($clean, $hosts, true)) {
+                    $hosts[] = $clean;
+                }
+            }
+        }
+
+        if (!empty($hosts)) {
+            $this->allowedHostnames = $hosts;
+        }
+
+        // Support trusted reverse-proxy IPs/CIDRs via environment variable (e.g. Cloudflare/Nginx/Hostinger)
+        // so RateLimitFilter keys unauthenticated traffic by real client IP without trusting spoofed headers in dev.
+        $rawProxyIps = env('APP_PROXY_IPS', getenv('APP_PROXY_IPS') ?: '');
+        if (!empty($rawProxyIps)) {
+            $header = trim((string) env('APP_PROXY_HEADER', getenv('APP_PROXY_HEADER') ?: 'X-Forwarded-For'));
+            if ($header === '') {
+                $header = 'X-Forwarded-For';
+            }
+            $entries = array_filter(array_map('trim', explode(',', (string) $rawProxyIps)));
+            foreach ($entries as $ipOrCidr) {
+                $this->proxyIPs[$ipOrCidr] = $header;
+            }
+        }
+    }
+
     /**
      * --------------------------------------------------------------------------
      * Index File

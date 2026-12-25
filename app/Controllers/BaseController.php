@@ -142,6 +142,26 @@ abstract class BaseController extends Controller
     }
 
     /**
+     * Determine whether session cookies must carry the Secure flag.
+     * Accounts for SSL-terminating proxies and production environment settings.
+     */
+    protected function isSecureRequest(): bool
+    {
+        if ($this->request->isSecure()) {
+            return true;
+        }
+        if (defined('ENVIRONMENT') && ENVIRONMENT === 'production') {
+            return true;
+        }
+        $forwardedProto = strtolower($this->request->getHeaderLine('X-Forwarded-Proto'));
+        if ($forwardedProto === 'https') {
+            return true;
+        }
+        $baseUrl = strtolower((string) env('app.baseURL', ''));
+        return str_starts_with($baseUrl, 'https://');
+    }
+
+    /**
      * Map of unit code strings to internal numeric IDs.
      */
     protected const GLOBAL_UNIT_MAP = [
@@ -228,6 +248,30 @@ abstract class BaseController extends Controller
         }
 
         return $this->forbiddenResponse("Jurisdiction error: Your unit (#{$userUnitId}) does not have access to ticket #{$ticket['id']}.");
+    }
+
+    /**
+     * Check whether a worker user is assigned to the specified ticket.
+     */
+    protected function isWorkerAssignedToTicket(string $ticketId, string $userId): bool
+    {
+        if ($userId === '' || $ticketId === '') {
+            return false;
+        }
+
+        $db  = \Config\Database::connect();
+        $row = $db->table('ticket_assignments ta')
+            ->select('ta.id')
+            ->join('personnel p', 'p.id = ta.personnel_id', 'left')
+            ->where('ta.ticket_id', $ticketId)
+            ->groupStart()
+                ->where('p.user_id', $userId)
+                ->orWhere('ta.personnel_id', $userId)
+            ->groupEnd()
+            ->get(1)
+            ->getRowArray();
+
+        return !empty($row);
     }
 
     /**

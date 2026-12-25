@@ -165,7 +165,7 @@ final class ApiContractTest extends CIUnitTestCase
         );
 
         $uris = array_column($this->frontendCalls, 'uri');
-        foreach (['tickets/intake', 'dispatch/assign', 'feedback', 'auth/login', 'director/analytics', 'projects'] as $key) {
+        foreach (['tickets/intake', 'dispatch/assign', 'feedback', 'auth/login', 'director/analytics', 'operations/config'] as $key) {
             $found = false;
             foreach ($uris as $uri) {
                 if (str_contains(str_replace('__P__', '', $uri), $key)) {
@@ -207,7 +207,8 @@ final class ApiContractTest extends CIUnitTestCase
             }
 
             // Fallback: direct regex-to-regex compatibility for templated URIs.
-            if (!$matched && $uriKnown === false) {
+            // Also handles GET .../(:segment) sharing a prefix with PATCH/DELETE .../(:num).
+            if (!$matched) {
                 foreach ($this->backendRoutes as $route) {
                     if (!in_array($call['verb'], $route['verbs'], true)) {
                         continue;

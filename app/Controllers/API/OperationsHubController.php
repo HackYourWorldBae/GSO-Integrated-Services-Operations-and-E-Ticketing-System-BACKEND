@@ -106,21 +106,7 @@ class OperationsHubController extends BaseController
         $search     = trim($this->request->getGet('search') ?? '');
         $activeOnly = $this->request->getGet('active_only') !== '0';
 
-        $materials = $this->materialModel->getByUnit($unit, $activeOnly);
-
-        if (!empty($category)) {
-            $materials = array_values(array_filter($materials, function ($item) use ($category) {
-                return strcasecmp($item['category'] ?? '', $category) === 0;
-            }));
-        }
-
-        if (!empty($search)) {
-            $term = strtolower($search);
-            $materials = array_values(array_filter($materials, function ($item) use ($term) {
-                return str_contains(strtolower($item['name'] ?? ''), $term) ||
-                       str_contains(strtolower($item['category'] ?? ''), $term);
-            }));
-        }
+        $materials = $this->materialModel->getByUnit($unit, $activeOnly, $category ?: null, $search ?: null);
 
         // Categorize unique categories for filters
         $fgmuCategories = array_values(array_unique(array_column(
@@ -169,6 +155,10 @@ class OperationsHubController extends BaseController
             return $this->errorResponse('Sub-unit must be either FGMU or LEAU.');
         }
 
+        if ($forbidden = $this->assertUnitAccess($unitCode)) {
+            return $forbidden;
+        }
+
         if (empty($name)) {
             return $this->errorResponse('Material name is required.');
         }
@@ -215,6 +205,10 @@ class OperationsHubController extends BaseController
             return $this->notFoundResponse('Material');
         }
 
+        if ($forbidden = $this->assertUnitAccess($material['unit_code'])) {
+            return $forbidden;
+        }
+
         $body = $this->request->getJSON(true) ?? [];
         $updateData = [];
 
@@ -222,6 +216,9 @@ class OperationsHubController extends BaseController
             $unitCode = strtoupper(trim($body['unit_code']));
             if (!in_array($unitCode, ['FGMU', 'LEAU'], true)) {
                 return $this->errorResponse('Sub-unit must be either FGMU or LEAU.');
+            }
+            if ($forbidden = $this->assertUnitAccess($unitCode)) {
+                return $forbidden;
             }
             $updateData['unit_code'] = $unitCode;
         }
@@ -295,6 +292,10 @@ class OperationsHubController extends BaseController
             return $this->notFoundResponse('Material');
         }
 
+        if ($forbidden = $this->assertUnitAccess($material['unit_code'])) {
+            return $forbidden;
+        }
+
         $body = $this->request->getJSON(true) ?? [];
         $newQuantity = max(0, (int) ($body['new_quantity'] ?? 0));
         $totalQuantity = isset($body['quantity_total']) 
@@ -326,6 +327,10 @@ class OperationsHubController extends BaseController
             return $this->notFoundResponse('Material');
         }
 
+        if ($forbidden = $this->assertUnitAccess($material['unit_code'])) {
+            return $forbidden;
+        }
+
         $this->materialModel->delete($id);
 
         $this->logAction('Material Deleted', "Removed '{$material['name']}' ({$material['unit_code']}) from central materials catalog.");
@@ -339,7 +344,11 @@ class OperationsHubController extends BaseController
      */
     public function seedDefaults(): ResponseInterface
     {
-        $seeded = $this->materialModel->seedDefaultsIfEmpty();
+        if (!in_array($this->currentUserRole(), ['director', 'superadmin'], true)) {
+            return $this->forbiddenResponse('Only the Director or Superadmin can seed default materials.');
+        }
+
+        $seeded = $this->materialModel->seedDefaultsIfEmpty(true);
 
         $this->logAction('Catalog Defaults Seeded', "Baseline FGMU and LEAU material library checked/seeded ({$seeded} items).");
 
@@ -356,13 +365,20 @@ class OperationsHubController extends BaseController
      */
     public function getHolidays(): ResponseInterface
     {
-        $this->holidayModel->seedDefaultsIfEmpty();
-
-        // Ensure deprecated regular and local_suspension types are removed from the registry
+        $cacheKey = 'special_holidays_seeded_ok';
+        $isSeeded = false;
         try {
-            $this->holidayModel->whereIn('type', ['regular', 'local_suspension'])->delete();
+            $isSeeded = (bool) cache()->get($cacheKey);
         } catch (\Throwable $e) {
-            // ignore if already clean
+            $isSeeded = false;
+        }
+        if (!$isSeeded) {
+            $this->holidayModel->seedDefaultsIfEmpty();
+            try {
+                cache()->save($cacheKey, 1, 3600);
+            } catch (\Throwable $e) {
+                // non-fatal
+            }
         }
 
         $activeOnly = $this->request->getGet('active_only') === '1';

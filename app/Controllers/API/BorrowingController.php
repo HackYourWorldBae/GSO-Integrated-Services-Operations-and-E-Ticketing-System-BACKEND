@@ -74,6 +74,11 @@ class BorrowingController extends BaseController
             return $this->forbiddenResponse('You do not have permission to approve borrowing requests.');
         }
 
+        // FGMU borrowing requests require Director/Superadmin approval; LEAU Unit Head may approve LEAU requests
+        if ((int) $ticket['unit_id'] === 1 && !in_array($role, ['director', 'superadmin'], true)) {
+            return $this->forbiddenResponse('FGMU borrowing requests require Director approval.');
+        }
+
         $borrowing = $this->borrowingModel->getByTicket($ticketId);
         if (!$borrowing) {
             return $this->notFoundResponse('Borrowing request not found for this ticket.');
@@ -89,9 +94,12 @@ class BorrowingController extends BaseController
         $unitCode = ($destUnitId === 1) ? 'FGMU' : 'LEAU';
         $approverTitle = in_array($role, ['director', 'superadmin'], true) ? 'Director' : "{$unitCode} Unit Head";
 
+        $db = Database::connect();
+        $db->transStart();
+
         $this->borrowingModel->update($borrowing['id'], [
-            'status'           => 'approved_director',
-            'updated_at'       => date('Y-m-d H:i:s'),
+            'status'     => 'approved_director',
+            'updated_at' => date('Y-m-d H:i:s'),
         ]);
 
         $this->ticketModel->update($ticketId, [
@@ -118,6 +126,12 @@ class BorrowingController extends BaseController
             "Borrowing Request Approved",
             "Your borrowing request #{$ticketId} has been approved by the {$approverTitle}. {$unitCode} Admin will now assign inventory."
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to approve borrowing request.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         // Notify destination Unit Admins (FGMU or LEAU) if approved by Director
         if (in_array($role, ['director', 'superadmin'], true)) {
@@ -174,6 +188,11 @@ class BorrowingController extends BaseController
             return $this->forbiddenResponse('You do not have permission to reject borrowing requests.');
         }
 
+        // FGMU borrowing requests require Director/Superadmin approval/rejection; LEAU Unit Head may reject LEAU requests
+        if ((int) $ticket['unit_id'] === 1 && !in_array($role, ['director', 'superadmin'], true)) {
+            return $this->forbiddenResponse('FGMU borrowing requests require Director approval.');
+        }
+
         $borrowing = $this->borrowingModel->getByTicket($ticketId);
         if (!$borrowing) {
             return $this->notFoundResponse('Borrowing request not found for this ticket.');
@@ -186,9 +205,12 @@ class BorrowingController extends BaseController
         $body = $this->request->getJSON(true) ?? [];
         $reason = sanitize_string($body['reason'] ?? 'Request declined');
 
+        $db = Database::connect();
+        $db->transStart();
+
         $this->borrowingModel->update($borrowing['id'], [
-            'status'           => 'cancelled',
-            'updated_at'       => date('Y-m-d H:i:s'),
+            'status'     => 'cancelled',
+            'updated_at' => date('Y-m-d H:i:s'),
         ]);
 
         $this->ticketModel->update($ticketId, [
@@ -209,6 +231,12 @@ class BorrowingController extends BaseController
             "Borrowing Request Declined",
             "Your borrowing request #{$ticketId} has been declined. Reason: {$reason}"
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to decline borrowing request.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         $this->sendBorrowingEmail($ticket['user_id'], $ticketId, 'declined', "Your borrowing request has been declined. Reason: {$reason}");
 
@@ -249,54 +277,79 @@ class BorrowingController extends BaseController
             return $this->errorResponse('Inventory assignment is only available for FGMU and LEAU tickets.');
         }
 
-        $borrowing = $this->borrowingModel->getByTicket($ticketId);
-        if (!$borrowing) {
-            return $this->notFoundResponse('Borrowing request not found for this ticket.');
-        }
-
-        if ($borrowing['status'] !== 'approved_director') {
-            return $this->errorResponse("Borrowing request must be approved by Director first. Current status: {$borrowing['status']}.");
-        }
-
         $body = $this->request->getJSON(true) ?? [];
 
         $inventoryId = sanitize_string($body['inventory_id'] ?? '');
-        $assignedQuantity = (int) ($body['assigned_quantity'] ?? 1);
+        $rawQty      = $body['assigned_quantity'] ?? 1;
+        if (!is_numeric($rawQty) || (int) $rawQty < 1 || (float) $rawQty != (int) $rawQty) {
+            return $this->errorResponse('assigned_quantity must be a positive integer of at least 1.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        $assignedQuantity = (int) $rawQty;
 
         if (empty($inventoryId)) {
             return $this->errorResponse('inventory_id is required.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
-        }
-
-        $inventory = $this->inventoryModel->find($inventoryId);
-        if (!$inventory) {
-            return $this->notFoundResponse('Inventory item');
-        }
-
-        if ((int) $inventory['unit_id'] !== (int) $ticket['unit_id']) {
-            return $this->errorResponse("Inventory item does not belong to {$unitCode}.");
-        }
-
-        if ((int) $inventory['quantity_available'] < $assignedQuantity) {
-            return $this->errorResponse("Insufficient quantity available. Available: {$inventory['quantity_available']}, Requested: {$assignedQuantity}.");
         }
 
         $db = Database::connect();
         $db->transStart();
 
         try {
-            // Update inventory availability
-            $newAvailable = (int) $inventory['quantity_available'] - $assignedQuantity;
-            $this->inventoryModel->update($inventoryId, [
-                'quantity_available' => $newAvailable,
-                'updated_at'         => date('Y-m-d H:i:s'),
-            ]);
+            $borrowing = $db->query('SELECT * FROM borrowing_requests WHERE ticket_id = ? FOR UPDATE', [$ticketId])->getRowArray();
+            if (!$borrowing) {
+                $db->transRollback();
+                return $this->notFoundResponse('Borrowing request not found for this ticket.');
+            }
+
+            if ($borrowing['status'] !== 'approved_director') {
+                $db->transRollback();
+                return $this->errorResponse("Borrowing request must be approved by Director first. Current status: {$borrowing['status']}.", [], ResponseInterface::HTTP_CONFLICT);
+            }
+
+            if (!empty($borrowing['quantity_needed']) && $assignedQuantity > (int) $borrowing['quantity_needed']) {
+                $db->transRollback();
+                return $this->errorResponse(
+                    "assigned_quantity ({$assignedQuantity}) cannot exceed the requested quantity ({$borrowing['quantity_needed']}).",
+                    [],
+                    ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
+
+            $inventory = $db->query('SELECT * FROM inventory_items WHERE id = ? FOR UPDATE', [$inventoryId])->getRowArray();
+            if (!$inventory) {
+                $db->transRollback();
+                return $this->notFoundResponse('Inventory item');
+            }
+
+            if ((int) $inventory['unit_id'] !== (int) $ticket['unit_id']) {
+                $db->transRollback();
+                return $this->errorResponse("Inventory item does not belong to {$unitCode}.");
+            }
+
+            if ((int) $inventory['quantity_available'] < $assignedQuantity) {
+                $db->transRollback();
+                return $this->errorResponse("Insufficient quantity available. Available: {$inventory['quantity_available']}, Requested: {$assignedQuantity}.", [], ResponseInterface::HTTP_CONFLICT);
+            }
+
+            // Atomic guarded deduction prevents negative stock and race conditions
+            $db->query(
+                'UPDATE inventory_items SET quantity_available = quantity_available - ?, updated_at = ? WHERE id = ? AND quantity_available >= ?',
+                [$assignedQuantity, date('Y-m-d H:i:s'), $inventoryId, $assignedQuantity]
+            );
+            if ($db->affectedRows() !== 1) {
+                $db->transRollback();
+                return $this->errorResponse(
+                    'Insufficient quantity available to fulfill this assignment.',
+                    [],
+                    ResponseInterface::HTTP_CONFLICT
+                );
+            }
 
             // Update borrowing request
             $this->borrowingModel->update($borrowing['id'], [
-                'status'               => 'inventory_assigned',
-                'assigned_inventory_id'=> $inventoryId,
-                'assigned_quantity'    => $assignedQuantity,
-                'updated_at'           => date('Y-m-d H:i:s'),
+                'status'                => 'inventory_assigned',
+                'assigned_inventory_id' => $inventoryId,
+                'assigned_quantity'     => $assignedQuantity,
+                'updated_at'            => date('Y-m-d H:i:s'),
             ]);
 
             // Update ticket
@@ -323,10 +376,10 @@ class BorrowingController extends BaseController
             );
 
             return $this->successResponse('Inventory assigned successfully.', [
-                'borrowing_id'    => $borrowing['id'],
-                'inventory_id'    => $inventoryId,
+                'borrowing_id'      => $borrowing['id'],
+                'inventory_id'      => $inventoryId,
                 'assigned_quantity' => $assignedQuantity,
-                'status'          => 'inventory_assigned',
+                'status'            => 'inventory_assigned',
             ]);
         } catch (\Throwable $e) {
             $db->transRollback();
@@ -363,40 +416,38 @@ class BorrowingController extends BaseController
             return $this->errorResponse('Inventory unassignment is only available for FGMU and LEAU tickets.');
         }
 
-        $borrowing = $this->borrowingModel->getByTicket($ticketId);
-        if (!$borrowing) {
-            return $this->notFoundResponse('Borrowing request not found for this ticket.');
-        }
-
-        if ($borrowing['status'] !== 'inventory_assigned') {
-            // Idempotent: If already approved_director and has no inventory assigned, return success
-            if ($borrowing['status'] === 'approved_director' && empty($borrowing['assigned_inventory_id'])) {
-                return $this->successResponse('Inventory is not assigned to this ticket.', [
-                    'borrowing_id' => $borrowing['id'],
-                    'status'       => 'approved_director',
-                ]);
-            }
-
-            return $this->errorResponse("Cannot unassign inventory from borrowing request in status '{$borrowing['status']}'.");
-        }
-
-        $inventoryId = $borrowing['assigned_inventory_id'] ?? null;
-        $assignedQuantity = (int) ($borrowing['assigned_quantity'] ?? 0);
-
         $db = Database::connect();
         $db->transStart();
 
         try {
-            // Restore inventory availability
-            if (!empty($inventoryId) && $assignedQuantity > 0) {
-                $inventory = $this->inventoryModel->find($inventoryId);
-                if ($inventory) {
-                    $newAvailable = (int) $inventory['quantity_available'] + $assignedQuantity;
-                    $this->inventoryModel->update($inventoryId, [
-                        'quantity_available' => $newAvailable,
-                        'updated_at'         => date('Y-m-d H:i:s'),
+            $borrowing = $db->query('SELECT * FROM borrowing_requests WHERE ticket_id = ? FOR UPDATE', [$ticketId])->getRowArray();
+            if (!$borrowing) {
+                $db->transRollback();
+                return $this->notFoundResponse('Borrowing request not found for this ticket.');
+            }
+
+            if ($borrowing['status'] !== 'inventory_assigned') {
+                $db->transRollback();
+                // Idempotent: If already approved_director and has no inventory assigned, return success
+                if ($borrowing['status'] === 'approved_director' && empty($borrowing['assigned_inventory_id'])) {
+                    return $this->successResponse('Inventory is not assigned to this ticket.', [
+                        'borrowing_id' => $borrowing['id'],
+                        'status'       => 'approved_director',
                     ]);
                 }
+
+                return $this->errorResponse("Cannot unassign inventory from borrowing request in status '{$borrowing['status']}'.", [], ResponseInterface::HTTP_CONFLICT);
+            }
+
+            $inventoryId      = $borrowing['assigned_inventory_id'] ?? null;
+            $assignedQuantity = (int) ($borrowing['assigned_quantity'] ?? 0);
+
+            // Atomic stock restoration clamped to quantity_total
+            if (!empty($inventoryId) && $assignedQuantity > 0) {
+                $db->query(
+                    'UPDATE inventory_items SET quantity_available = LEAST(quantity_total, quantity_available + ?), updated_at = ? WHERE id = ?',
+                    [$assignedQuantity, date('Y-m-d H:i:s'), $inventoryId]
+                );
             }
 
             // Revert borrowing request
@@ -474,6 +525,9 @@ class BorrowingController extends BaseController
         $body = $this->request->getJSON(true) ?? [];
         $notes = sanitize_string($body['notes'] ?? '');
 
+        $db = Database::connect();
+        $db->transStart();
+
         $this->borrowingModel->update($borrowing['id'], [
             'status'     => 'ready_for_pickup',
             'updated_at' => date('Y-m-d H:i:s'),
@@ -497,6 +551,12 @@ class BorrowingController extends BaseController
             "Ready for Pickup",
             "Your borrowing request #{$ticketId} is ready for pickup. Please visit {$unitCode} office to collect the item(s)."
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to mark ready for pickup.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         $this->sendBorrowingEmail($ticket['user_id'], $ticketId, 'ready_for_pickup', "Your borrowing request is ready for pickup. Please visit {$unitCode} office to collect the item(s).");
 
@@ -542,11 +602,21 @@ class BorrowingController extends BaseController
         $pickedUpBy = sanitize_string($body['picked_up_by'] ?? $this->currentUserId());
         $notes = sanitize_string($body['notes'] ?? '');
 
+        if (!empty($body['picked_up_by'])) {
+            $userModel = new UserModel();
+            if (!$userModel->find($pickedUpBy)) {
+                return $this->errorResponse('Invalid picked_up_by user ID.', ['picked_up_by' => ['User not found.']], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        $db = Database::connect();
+        $db->transStart();
+
         $this->borrowingModel->update($borrowing['id'], [
-            'status'          => 'picked_up',
-            'picked_up_at'    => date('Y-m-d H:i:s'),
-            'picked_up_by'    => $pickedUpBy,
-            'updated_at'      => date('Y-m-d H:i:s'),
+            'status'       => 'picked_up',
+            'picked_up_at' => date('Y-m-d H:i:s'),
+            'picked_up_by' => $pickedUpBy,
+            'updated_at'   => date('Y-m-d H:i:s'),
         ]);
 
         $this->ticketModel->update($ticketId, [
@@ -564,6 +634,12 @@ class BorrowingController extends BaseController
             "Item Picked Up",
             "You have picked up the item(s) for borrowing request #{$ticketId}. Expected return date: " . date('M d, Y', strtotime($borrowing['expected_return_date'])) . "."
         );
+
+        $db->transComplete();
+
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to record pickup.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
 
         return $this->successResponse('Pickup recorded.', [
             'borrowing_id' => $borrowing['id'],
@@ -594,64 +670,75 @@ class BorrowingController extends BaseController
             return $this->forbiddenResponse("Only {$unitCode} Admin can record return.");
         }
 
-        $borrowing = $this->borrowingModel->getByTicket($ticketId);
-        if (!$borrowing) {
-            return $this->notFoundResponse('Borrowing request not found for this ticket.');
-        }
-
-        if (!in_array($borrowing['status'], ['picked_up', 'overdue'], true)) {
-            return $this->errorResponse("Borrowing request must be picked up or overdue to be returned. Current status: {$borrowing['status']}.");
-        }
-
         $body = $this->request->getJSON(true) ?? [];
 
-        $returnCondition = sanitize_string($body['return_condition'] ?? 'good');
-        $returnNotes = sanitize_string($body['return_notes'] ?? '');
-        $returnedBy = sanitize_string($body['returned_by'] ?? $this->currentUserId());
+        $returnCondition = strtolower(trim(sanitize_string($body['return_condition'] ?? 'good')));
+        $returnNotes     = sanitize_string($body['return_notes'] ?? '');
+        $returnedBy      = sanitize_string($body['returned_by'] ?? $this->currentUserId());
 
         // Validate return condition
         $validConditions = ['excellent', 'good', 'fair', 'damaged', 'lost'];
         if (!in_array($returnCondition, $validConditions, true)) {
-            $returnCondition = 'good';
+            return $this->errorResponse('Invalid return_condition. Must be one of: excellent, good, fair, damaged, lost.', ['return_condition' => ['Invalid return condition.']], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
+
+        if (!empty($body['returned_by'])) {
+            $userModel = new UserModel();
+            if (!$userModel->find($returnedBy)) {
+                return $this->errorResponse('Invalid returned_by user ID.', ['returned_by' => ['User not found.']], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        $restorableConditions = ['excellent', 'good', 'fair'];
+        $shouldRestoreStock   = in_array($returnCondition, $restorableConditions, true);
 
         $db = Database::connect();
         $db->transStart();
 
         try {
-            // Restore inventory quantity
-            if ($borrowing['assigned_inventory_id'] && $borrowing['assigned_quantity']) {
-                $inventory = $this->inventoryModel->find($borrowing['assigned_inventory_id']);
-                if ($inventory) {
-                    $newAvailable = (int) $inventory['quantity_available'] + (int) $borrowing['assigned_quantity'];
-                    $this->inventoryModel->update($borrowing['assigned_inventory_id'], [
-                        'quantity_available' => $newAvailable,
-                        'updated_at'         => date('Y-m-d H:i:s'),
-                    ]);
-                }
+            $borrowing = $db->query('SELECT * FROM borrowing_requests WHERE ticket_id = ? FOR UPDATE', [$ticketId])->getRowArray();
+            if (!$borrowing) {
+                $db->transRollback();
+                return $this->notFoundResponse('Borrowing request not found for this ticket.');
+            }
+
+            if (!in_array($borrowing['status'], ['picked_up', 'overdue'], true)) {
+                $db->transRollback();
+                return $this->errorResponse("Borrowing request must be picked up or overdue to be returned. Current status: {$borrowing['status']}.", [], ResponseInterface::HTTP_CONFLICT);
+            }
+
+            // Restore inventory quantity ONLY for good/fair/excellent returns.
+            // Lost and damaged returns stay withheld from available stock (quantity_total unchanged).
+            $assignedQty = (int) ($borrowing['assigned_quantity'] ?? 0);
+            if ($shouldRestoreStock && !empty($borrowing['assigned_inventory_id']) && $assignedQty > 0) {
+                $db->query(
+                    'UPDATE inventory_items SET quantity_available = LEAST(quantity_total, quantity_available + ?), updated_at = ? WHERE id = ?',
+                    [$assignedQty, date('Y-m-d H:i:s'), $borrowing['assigned_inventory_id']]
+                );
             }
 
             // Update borrowing request
             $this->borrowingModel->update($borrowing['id'], [
-                'status'            => 'returned',
-                'returned_at'       => date('Y-m-d H:i:s'),
-                'returned_by'       => $returnedBy,
-                'return_condition'  => $returnCondition,
-                'return_notes'      => $returnNotes,
-                'updated_at'        => date('Y-m-d H:i:s'),
+                'status'           => 'returned',
+                'returned_at'      => date('Y-m-d H:i:s'),
+                'returned_by'      => $returnedBy,
+                'return_condition' => $returnCondition,
+                'return_notes'     => $returnNotes,
+                'updated_at'       => date('Y-m-d H:i:s'),
             ]);
 
             // Update ticket - auto archive, no rating form
             $this->ticketModel->update($ticketId, [
-                'status'         => 'closed',
-                'status_label'   => 'Returned & Completed',
-                'is_archived'    => 1,
-                'completed_at'   => date('Y-m-d H:i:s'),
-                'current_step'   => 7,
-                'updated_at'     => date('Y-m-d H:i:s'),
+                'status'       => 'closed',
+                'status_label' => 'Returned & Completed',
+                'is_archived'  => 1,
+                'completed_at' => date('Y-m-d H:i:s'),
+                'current_step' => 7,
+                'updated_at'   => date('Y-m-d H:i:s'),
             ]);
 
-            $this->logModel->logAction($ticketId, $this->currentUserId(), 'Item Returned', "Item returned. Condition: {$returnCondition}. Notes: {$returnNotes}");
+            $stockNote = $shouldRestoreStock ? 'Stock restored to available inventory.' : 'Stock withheld from available inventory pending review/replacement.';
+            $this->logModel->logAction($ticketId, $this->currentUserId(), 'Item Returned', "Item returned. Condition: {$returnCondition}. {$stockNote} Notes: {$returnNotes}");
 
             $db->transComplete();
 
@@ -667,8 +754,9 @@ class BorrowingController extends BaseController
             );
 
             return $this->successResponse('Item returned and request completed.', [
-                'borrowing_id' => $borrowing['id'],
-                'status'       => 'returned',
+                'borrowing_id'   => $borrowing['id'],
+                'status'         => 'returned',
+                'stock_restored' => $shouldRestoreStock,
             ]);
         } catch (\Throwable $e) {
             $db->transRollback();
@@ -700,15 +788,6 @@ class BorrowingController extends BaseController
             return $this->forbiddenResponse("Only {$unitCode} Admin can cancel borrowing requests.");
         }
 
-        $borrowing = $this->borrowingModel->getByTicket($ticketId);
-        if (!$borrowing) {
-            return $this->notFoundResponse('Borrowing request not found for this ticket.');
-        }
-
-        if (in_array($borrowing['status'], ['returned', 'cancelled'], true)) {
-            return $this->errorResponse("Cannot cancel a borrowing request that is already {$borrowing['status']}.");
-        }
-
         $body = $this->request->getJSON(true) ?? [];
         $reason = sanitize_string($body['reason'] ?? "Cancelled by {$unitCode} Admin");
 
@@ -716,16 +795,24 @@ class BorrowingController extends BaseController
         $db->transStart();
 
         try {
-            // Restore inventory if assigned
-            if ($borrowing['assigned_inventory_id'] && $borrowing['assigned_quantity'] && in_array($borrowing['status'], ['inventory_assigned', 'ready_for_pickup', 'picked_up', 'overdue'], true)) {
-                $inventory = $this->inventoryModel->find($borrowing['assigned_inventory_id']);
-                if ($inventory) {
-                    $newAvailable = (int) $inventory['quantity_available'] + (int) $borrowing['assigned_quantity'];
-                    $this->inventoryModel->update($borrowing['assigned_inventory_id'], [
-                        'quantity_available' => $newAvailable,
-                        'updated_at'         => date('Y-m-d H:i:s'),
-                    ]);
-                }
+            $borrowing = $db->query('SELECT * FROM borrowing_requests WHERE ticket_id = ? FOR UPDATE', [$ticketId])->getRowArray();
+            if (!$borrowing) {
+                $db->transRollback();
+                return $this->notFoundResponse('Borrowing request not found for this ticket.');
+            }
+
+            if (in_array($borrowing['status'], ['returned', 'cancelled', 'rejected_director'], true)) {
+                $db->transRollback();
+                return $this->errorResponse("Cannot cancel a borrowing request that is already {$borrowing['status']}.", [], ResponseInterface::HTTP_CONFLICT);
+            }
+
+            // Atomic stock restoration clamped to quantity_total if stock was held
+            $assignedQty = (int) ($borrowing['assigned_quantity'] ?? 0);
+            if (!empty($borrowing['assigned_inventory_id']) && $assignedQty > 0 && in_array($borrowing['status'], ['inventory_assigned', 'ready_for_pickup', 'picked_up', 'overdue'], true)) {
+                $db->query(
+                    'UPDATE inventory_items SET quantity_available = LEAST(quantity_total, quantity_available + ?), updated_at = ? WHERE id = ?',
+                    [$assignedQty, date('Y-m-d H:i:s'), $borrowing['assigned_inventory_id']]
+                );
             }
 
             $this->borrowingModel->update($borrowing['id'], [
@@ -814,7 +901,7 @@ class BorrowingController extends BaseController
             return $this->forbiddenResponse('You do not have permission to view this borrowing request.');
         }
 
-        if ($this->isStaffRole() && $role === 'admin') {
+        if ($this->isStaffRole() && in_array($role, ['admin', 'staff'], true)) {
             if ($forbidden = $this->assertUnitAccess((int) $ticket['unit_id'])) {
                 return $forbidden;
             }
@@ -875,14 +962,8 @@ class BorrowingController extends BaseController
         $page   = max(1, (int) ($this->request->getGet('page') ?? 1));
         $perPage = min(500, max(1, (int) ($this->request->getGet('per_page') ?? 100)));
 
-        // Automatic overdue sync: any picked-up request past its expected return
-        // date is flipped to overdue on every queue read, so the Active >
-        // Borrowed Requests tab is always correct with no manual button.
-        try {
-            $this->borrowingModel->markOverdue();
-        } catch (\Throwable $e) {
-            log_message('error', '[BorrowingController::getQueue] auto-mark overdue failed: ' . $e->getMessage());
-        }
+        // Cache-throttled overdue sync (max once / 5 min) so GET polls stay read-only
+        \App\Libraries\ScheduledTicketSyncService::runThrottledOverdueSync();
 
         $tickets = $this->borrowingModel->getQueue($status, $perPage, ($page - 1) * $perPage, $targetUnitId);
 
@@ -907,18 +988,20 @@ class BorrowingController extends BaseController
             return $forbidden;
         }
 
-        // Same automatic sync as the queue endpoint.
-        try {
-            $this->borrowingModel->markOverdue();
-        } catch (\Throwable $e) {
-            log_message('error', '[BorrowingController::getOverdue] auto-mark overdue failed: ' . $e->getMessage());
-        }
+        // Cache-throttled overdue sync (max once / 5 min)
+        \App\Libraries\ScheduledTicketSyncService::runThrottledOverdueSync();
 
-        $overdue = $this->borrowingModel->getOverdue($targetUnitId ?: 0);
+        $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
+        $perPage = max(1, min(500, (int) ($this->request->getGet('per_page') ?? 100)));
+        $offset  = ($page - 1) * $perPage;
+
+        $overdue = $this->borrowingModel->getOverdue($targetUnitId ?: 0, $perPage, $offset);
 
         return $this->successResponse('Overdue borrowing requests retrieved.', [
             'overdue_requests' => $overdue,
             'count'            => count($overdue),
+            'page'             => $page,
+            'per_page'         => $perPage,
         ]);
     }
 

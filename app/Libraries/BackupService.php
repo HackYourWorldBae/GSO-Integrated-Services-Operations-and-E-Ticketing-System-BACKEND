@@ -157,11 +157,115 @@ class BackupService
         }
 
         $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
-        if ($ext === 'zip') {
-            return $this->executeZipRestore($filePath, "{$backup['file_name']} [{$sourceLabel}]", $userId);
+        if ($ext !== 'gsobak') {
+            return [
+                'success' => false,
+                'message' => 'Only signed, encrypted GSO system backup archives (.gsobak) are accepted for restoration.',
+            ];
         }
 
-        return $this->executeSqlRestore($filePath, "{$backup['file_name']} [{$sourceLabel}]", $userId);
+        $tempZipPath = $this->backupDir . 'restore_decrypted_' . bin2hex(random_bytes(8)) . '.zip';
+        try {
+            $verify = $this->verifyAndDecryptBackup($filePath, $tempZipPath);
+            if (!$verify['success']) {
+                return $verify;
+            }
+            return $this->executeZipRestore($tempZipPath, "{$backup['file_name']} [{$sourceLabel}]", $userId);
+        } finally {
+            if (file_exists($tempZipPath)) {
+                @unlink($tempZipPath);
+            }
+        }
+    }
+
+    /**
+     * Derive separate encryption and HMAC keys for backup archives from encryption.key.
+     *
+     * @return array{encKey: string, macKey: string}
+     */
+    private function getBackupKeys(): array
+    {
+        $rawKey = env('encryption.key') ?: getenv('encryption.key');
+        if (empty($rawKey)) {
+            throw new \RuntimeException('encryption.key is not configured.');
+        }
+
+        return [
+            'encKey' => hash_hmac('sha256', 'gso-backup-enc', (string) $rawKey, true),
+            'macKey' => hash_hmac('sha256', 'gso-backup-mac', (string) $rawKey, true),
+        ];
+    }
+
+    /**
+     * Encrypt and HMAC-SHA256 sign a ZIP archive into a .gsobak file (Encrypt-then-MAC).
+     * Format: "GSOBK1\x01" (7) + IV (12) + Tag (16) + Ciphertext + HMAC-SHA256 (32).
+     */
+    private function encryptAndSignBackup(string $sourceZipPath, string $destPath): void
+    {
+        $plaintext = file_get_contents($sourceZipPath);
+        if ($plaintext === false) {
+            throw new \RuntimeException('Failed to read staging ZIP archive for encryption.');
+        }
+
+        $keys = $this->getBackupKeys();
+        $iv   = random_bytes(12);
+        $tag  = '';
+
+        $ciphertext = openssl_encrypt($plaintext, 'aes-256-gcm', $keys['encKey'], OPENSSL_RAW_DATA, $iv, $tag, '', 16);
+        if ($ciphertext === false) {
+            throw new \RuntimeException('Backup encryption failed.');
+        }
+
+        $body = "GSOBK1\x01" . $iv . $tag . $ciphertext;
+        $mac  = hash_hmac('sha256', $body, $keys['macKey'], true);
+
+        if (file_put_contents($destPath, $body . $mac) === false) {
+            throw new \RuntimeException('Failed to write encrypted backup archive.');
+        }
+    }
+
+    /**
+     * Verify HMAC-SHA256 signature and decrypt a .gsobak archive to a temporary ZIP path.
+     */
+    private function verifyAndDecryptBackup(string $sourcePath, string $destZipPath): array
+    {
+        if (!file_exists($sourcePath)) {
+            return ['success' => false, 'message' => 'Backup archive file does not exist.'];
+        }
+
+        $payload = file_get_contents($sourcePath);
+        if ($payload === false || strlen($payload) < (7 + 12 + 16 + 32)) {
+            return ['success' => false, 'message' => 'Backup archive is invalid or truncated.'];
+        }
+
+        $magic = substr($payload, 0, 7);
+        if ($magic !== "GSOBK1\x01") {
+            return ['success' => false, 'message' => 'Unrecognized backup format. Only signed GSO (.gsobak) backups are accepted.'];
+        }
+
+        $body        = substr($payload, 0, -32);
+        $providedMac = substr($payload, -32);
+
+        $keys        = $this->getBackupKeys();
+        $expectedMac = hash_hmac('sha256', $body, $keys['macKey'], true);
+        if (!hash_equals($expectedMac, $providedMac)) {
+            return ['success' => false, 'message' => 'Backup integrity verification failed: invalid signature or tampered archive.'];
+        }
+
+        $iv         = substr($body, 7, 12);
+        $tag        = substr($body, 19, 16);
+        $ciphertext = substr($body, 35);
+
+        $plaintext = openssl_decrypt($ciphertext, 'aes-256-gcm', $keys['encKey'], OPENSSL_RAW_DATA, $iv, $tag);
+        if ($plaintext === false) {
+            return ['success' => false, 'message' => 'Backup decryption failed: authentication tag mismatch.'];
+        }
+
+        if (file_put_contents($destZipPath, $plaintext) === false) {
+            return ['success' => false, 'message' => 'Failed to stage decrypted backup archive.'];
+        }
+
+        return ['success' => true, 'message' => 'Verified and decrypted.'];
     }
 
     /**
@@ -181,7 +285,8 @@ class BackupService
     }
 
     /**
-     * Restore database or media files from an uploaded SQL or ZIP file.
+     * Restore database and media files from an uploaded signed, encrypted .gsobak backup.
+     * Unsigned/external .sql or .zip uploads are rejected.
      */
     public function restoreFromUpload(string $uploadedTempPath, string $originalName, ?string $userId = null): array
     {
@@ -193,14 +298,17 @@ class BackupService
         }
 
         $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-        if (!in_array($ext, ['sql', 'zip'], true)) {
+        if ($ext !== 'gsobak') {
             return [
                 'success' => false,
-                'message' => 'Invalid backup file format. Only .sql database dumps and .zip archives are supported.',
+                'message' => 'Only signed, encrypted GSO system backup archives (.gsobak) are accepted for restoration.',
             ];
         }
 
-        $destPath = $this->backupDir . 'restore_upload_' . date('Ymd_His') . '_' . basename($originalName);
+        $safeBase    = preg_replace('/[^a-zA-Z0-9._-]/', '_', basename($originalName));
+        $destPath    = $this->backupDir . 'restore_upload_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4)) . '_' . $safeBase;
+        $tempZipPath = $this->backupDir . 'restore_decrypted_' . bin2hex(random_bytes(8)) . '.zip';
+
         if (!move_uploaded_file($uploadedTempPath, $destPath) && !copy($uploadedTempPath, $destPath)) {
             return [
                 'success' => false,
@@ -208,11 +316,20 @@ class BackupService
             ];
         }
 
-        if ($ext === 'zip') {
-            return $this->executeZipRestore($destPath, $originalName, $userId);
+        try {
+            $verify = $this->verifyAndDecryptBackup($destPath, $tempZipPath);
+            if (!$verify['success']) {
+                return $verify;
+            }
+            return $this->executeZipRestore($tempZipPath, $safeBase, $userId);
+        } finally {
+            if (file_exists($destPath)) {
+                @unlink($destPath);
+            }
+            if (file_exists($tempZipPath)) {
+                @unlink($tempZipPath);
+            }
         }
-
-        return $this->executeSqlRestore($destPath, $originalName, $userId);
     }
 
     /**
@@ -261,12 +378,6 @@ class BackupService
                     'details'        => "Backup snapshot {$backup['file_name']} synced to Google Drive.",
                     'metadata'       => ['file_name' => $backup['file_name'], 'file_id' => $upload['file_id']],
                 ]);
-                $this->ticketLogModel->logAction(
-                    'SYSTEM-BACKUP',
-                    null,
-                    'Snapshot Synced to Drive',
-                    "Backup snapshot {$backup['file_name']} successfully uploaded to Google Drive."
-                );
             } catch (Throwable $ignored) {}
 
             return [
@@ -324,12 +435,7 @@ class BackupService
                 'details'        => "Backup snapshot deleted: {$backup['file_name']}",
                 'metadata'       => ['file_name' => $backup['file_name']],
             ]);
-            $this->ticketLogModel->logAction(
-                'SYSTEM-BACKUP',
-                $userId,
-                'Backup Snapshot Deleted',
-                "Backup snapshot permanently removed: {$backup['file_name']}"
-            );
+            // Non-blocking audit log only (ticket_logs requires a valid ticket FK)
         } catch (Throwable $logErr) {
             // Non-blocking log failure
         }
@@ -400,12 +506,6 @@ class BackupService
                     'details'        => "Database restored from snapshot: {$sourceName}",
                     'metadata'       => ['restored_from' => $sourceName],
                 ]);
-                $this->ticketLogModel->logAction(
-                    'SYSTEM-RESTORE',
-                    $userId,
-                    'System Snapshot Restored',
-                    "Database successfully restored from snapshot: {$sourceName}."
-                );
             } catch (Throwable $logErr) {
                 // Non-blocking log failure
             }
@@ -500,22 +600,19 @@ class BackupService
             ]);
 
             try {
-                $this->activityLogModel->insert([
+                $this->activityLogModel->logEvent([
                     'actor_id'       => $userId,
                     'event_type'     => 'SYSTEM_BACKUP_CREATED',
                     'severity'       => 'info',
-                    'ip_address'     => service('request')->getIPAddress() ?? '127.0.0.1',
-                    'user_agent'     => (string) service('request')->getUserAgent(),
                     'device_summary' => 'Media Archive',
                     'details'        => "Media & documents backup created: {$fileName} ({$fileCount} files, " . number_format($fileSizeBytes) . " bytes)",
-                    'metadata'       => json_encode([
+                    'metadata'       => [
                         'file_name'         => $fileName,
                         'category'          => 'media',
                         'files_count'       => $fileCount,
                         'size_bytes'        => $fileSizeBytes,
                         'cloud_sync_status' => $driveStatus,
-                    ]),
-                    'created_at'     => date('Y-m-d H:i:s'),
+                    ],
                 ]);
             } catch (Throwable $ignored) {}
 
@@ -557,13 +654,14 @@ class BackupService
         $dbPort = $db->port ?: 3306;
 
         $timestamp = date('Ymd_His');
-        $fileName  = "snapshot_{$timestamp}.zip";
+        $fileName  = "snapshot_{$timestamp}.gsobak";
         $filePath  = $this->backupDir . $fileName;
+        $tempZip   = $this->backupDir . "temp_snapshot_{$timestamp}_" . bin2hex(random_bytes(4)) . ".zip";
         $tempSql   = $this->backupDir . "temp_dump_{$timestamp}.sql";
         $uploadsDir = WRITEPATH . 'uploads' . DIRECTORY_SEPARATOR;
 
         try {
-            // 1. Generate SQL dump
+            // 1. Generate SQL dump (excluding ephemeral token/session/OTP tables)
             $dumpSettings = [
                 'add-drop-table'             => true,
                 'add-locks'                  => false,
@@ -572,16 +670,16 @@ class BackupService
                 'single-transaction'         => true,
                 'lock-tables'                => false,
                 'default-character-set'      => 'utf8mb4',
-                'exclude-tables'             => ['system_backups'],
+                'exclude-tables'             => ['system_backups', 'password_resets', 'user_mfa_challenges', 'user_sessions'],
             ];
 
             $dsn  = "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4";
             $dump = new Mysqldump($dsn, $dbUser, $dbPass, $dumpSettings);
             $dump->start($tempSql);
 
-            // 2. Create ZIP archive
+            // 2. Create staging ZIP archive
             $zip = new \ZipArchive();
-            if ($zip->open($filePath, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
+            if ($zip->open($tempZip, \ZipArchive::CREATE | \ZipArchive::OVERWRITE) !== true) {
                 throw new \RuntimeException('Failed to initialize Full System ZIP archive.');
             }
 
@@ -598,6 +696,7 @@ class BackupService
             $manifest = [
                 'system'            => 'GSO Integrated Services Operations & E-Ticketing System',
                 'archive_type'      => 'full_disaster_recovery',
+                'format'            => 'GSOBK1',
                 'database'          => $dbName,
                 'tables_count'      => count($tables),
                 'media_files_count' => $mediaCount,
@@ -607,8 +706,14 @@ class BackupService
             $zip->addFromString('manifest.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
             $zip->close();
 
+            // 3. Encrypt & HMAC-SHA256 sign staging ZIP into final .gsobak archive
+            $this->encryptAndSignBackup($tempZip, $filePath);
+
             if (file_exists($tempSql)) {
                 @unlink($tempSql);
+            }
+            if (file_exists($tempZip)) {
+                @unlink($tempZip);
             }
 
             $fileSizeBytes = (int) filesize($filePath);
@@ -669,12 +774,6 @@ class BackupService
                         'cloud_sync_status' => $driveStatus,
                     ],
                 ]);
-                $this->ticketLogModel->logAction(
-                    'SYSTEM-SNAPSHOT',
-                    $userId,
-                    'System Snapshot Created',
-                    "Full disaster recovery snapshot created: {$fileName} (Database + {$mediaCount} uploads, " . number_format($fileSizeBytes) . " bytes). Synced to Google Drive [{$driveStatus}]."
-                );
             } catch (Throwable $ignored) {}
 
             $finalRecord = $this->backupModel->find($backupRecordId);
@@ -736,17 +835,62 @@ class BackupService
         $restoredMediaCount = 0;
         $dbRestored         = false;
 
+        $maxEntries     = 5000;
+        $maxEntryBytes  = 50 * 1024 * 1024;  // 50MB per entry
+        $maxTotalBytes  = 250 * 1024 * 1024; // 250MB total uncompressed
+        $allowedExtList = ['jpg', 'jpeg', 'png', 'webp', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'txt'];
+
         try {
-            // Pre-validation pass: scan all entries for Zip Slip attacks before extracting anything
+            if ($zip->numFiles > $maxEntries) {
+                $zip->close();
+                return [
+                    'success' => false,
+                    'message' => "Archive rejected: entry count ({$zip->numFiles}) exceeds maximum limit ({$maxEntries}).",
+                ];
+            }
+
+            // Pre-validation pass: Zip-Slip, null bytes, ZIP-bomb caps, and extension allowlist
+            $totalUncompressed = 0;
             for ($i = 0; $i < $zip->numFiles; $i++) {
                 $stat      = $zip->statIndex($i);
-                $entryName = $stat['name'];
+                $entryName = $stat['name'] ?? '';
+                $entrySize = (int) ($stat['size'] ?? 0);
 
-                if (str_contains($entryName, '..') || str_starts_with($entryName, '/') || str_starts_with($entryName, '\\')) {
+                if (str_contains($entryName, "\0") || str_contains($entryName, '..') || str_starts_with($entryName, '/') || str_starts_with($entryName, '\\')) {
                     $zip->close();
                     return [
                         'success' => false,
-                        'message' => "Archive rejected: contains an invalid or malicious relative path: {$entryName}",
+                        'message' => "Archive rejected: contains an invalid or malicious relative path.",
+                    ];
+                }
+
+                if ($entrySize < 0 || $entrySize > $maxEntryBytes) {
+                    $zip->close();
+                    return [
+                        'success' => false,
+                        'message' => "Archive rejected: an entry exceeds the maximum uncompressed size limit.",
+                    ];
+                }
+
+                $totalUncompressed += $entrySize;
+                if ($totalUncompressed > $maxTotalBytes) {
+                    $zip->close();
+                    return [
+                        'success' => false,
+                        'message' => "Archive rejected: total uncompressed size exceeds the maximum safety limit.",
+                    ];
+                }
+
+                if (substr($entryName, -1) === '/' || substr($entryName, -1) === '\\' || $entryName === 'manifest.json') {
+                    continue;
+                }
+
+                $entryExt = strtolower(pathinfo($entryName, PATHINFO_EXTENSION));
+                if ($entryExt !== 'sql' && !in_array($entryExt, $allowedExtList, true)) {
+                    $zip->close();
+                    return [
+                        'success' => false,
+                        'message' => "Archive rejected: disallowed file extension (.{$entryExt}).",
                     ];
                 }
             }
@@ -757,7 +901,7 @@ class BackupService
                 $entryName = $stat['name'];
 
                 if (str_ends_with(strtolower($entryName), '.sql')) {
-                    $tempSqlPath = $this->backupDir . 'restore_extracted_' . uniqid() . '.sql';
+                    $tempSqlPath = $this->backupDir . 'restore_extracted_' . bin2hex(random_bytes(8)) . '.sql';
                     $content     = $zip->getFromIndex($i);
                     if ($content !== false && strlen($content) > 0) {
                         file_put_contents($tempSqlPath, $content);
@@ -771,6 +915,7 @@ class BackupService
             if ($sqlFileExtracted) {
                 $sqlResult = $this->executeSqlRestore($sqlFileExtracted, "{$sourceName} [database.sql]", $userId);
                 @unlink($sqlFileExtracted);
+                $sqlFileExtracted = null;
 
                 if (!$sqlResult['success']) {
                     $zip->close();
@@ -782,7 +927,12 @@ class BackupService
                 $dbRestored = true;
             }
 
-            // Second pass: extract media uploads
+            $realUploadBase = realpath($uploadBaseDir);
+            if ($realUploadBase === false) {
+                throw new \RuntimeException('Upload root directory could not be resolved.');
+            }
+
+            // Second pass: extract verified media uploads with strict realpath containment
             for ($i = 0; $i < $zip->numFiles; $i++) {
                 $stat      = $zip->statIndex($i);
                 $entryName = $stat['name'];
@@ -801,16 +951,26 @@ class BackupService
                     continue;
                 }
 
-                $targetPath = $uploadBaseDir . str_replace('/', DIRECTORY_SEPARATOR, $relPath);
+                $entryExt = strtolower(pathinfo($relPath, PATHINFO_EXTENSION));
+                if (!in_array($entryExt, $allowedExtList, true)) {
+                    continue;
+                }
+
+                $targetPath = $realUploadBase . DIRECTORY_SEPARATOR . str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relPath);
                 $targetDir  = dirname($targetPath);
 
                 if (!is_dir($targetDir)) {
                     mkdir($targetDir, 0755, true);
                 }
 
+                $realTargetDir = realpath($targetDir);
+                if ($realTargetDir === false || ($realTargetDir !== $realUploadBase && !str_starts_with($realTargetDir, $realUploadBase . DIRECTORY_SEPARATOR))) {
+                    throw new \RuntimeException('Archive extraction path escapes uploads root.');
+                }
+
                 $fileData = $zip->getFromIndex($i);
                 if ($fileData !== false) {
-                    file_put_contents($targetPath, $fileData);
+                    file_put_contents($realTargetDir . DIRECTORY_SEPARATOR . basename($targetPath), $fileData);
                     $restoredMediaCount++;
                 }
             }
@@ -831,12 +991,6 @@ class BackupService
                         'media_count' => $restoredMediaCount,
                     ],
                 ]);
-                $this->ticketLogModel->logAction(
-                    'SYSTEM-RESTORE',
-                    $userId,
-                    'System Snapshot Restored',
-                    "Full disaster recovery snapshot restored from {$sourceName}: " . ($dbRestored ? "Database schema and records restored. " : "") . "{$restoredMediaCount} media files extracted."
-                );
             } catch (Throwable $ignored) {}
 
             $msgParts = [];
@@ -953,12 +1107,6 @@ class BackupService
                             'total_before'    => $totalCount,
                         ],
                     ]);
-                    $this->ticketLogModel->logAction(
-                        'SYSTEM-RETENTION',
-                        $userId,
-                        'Oldest Snapshot Pruned',
-                        "Automated disaster recovery retention policy removed oldest snapshot: {$fileName} to maintain {$limit} max snapshots."
-                    );
                 } catch (Throwable $ignored) {}
             }
         }

@@ -172,8 +172,9 @@ class BorrowingWorkflow
      * Evaluates explicit borrowing relation, service type string, or borrowing_requests table entry.
      *
      * @param array<string, mixed> $ticket
+     * @param bool $allowDbFallback When false (or when 'borrowing' key is preloaded), skips DB lookup.
      */
-    public static function isBorrowingTicket(array $ticket): bool
+    public static function isBorrowingTicket(array $ticket, bool $allowDbFallback = true): bool
     {
         if (!empty($ticket['borrowing'])) {
             return true;
@@ -181,6 +182,11 @@ class BorrowingWorkflow
 
         if (self::isBorrowingService($ticket['service_type'] ?? null)) {
             return true;
+        }
+
+        // If caller already bulk-loaded the 'borrowing' relation (even if null), skip per-row DB fallback.
+        if (!$allowDbFallback || array_key_exists('borrowing', $ticket)) {
+            return false;
         }
 
         $ticketId = (string) ($ticket['id'] ?? $ticket['ticket_id'] ?? '');

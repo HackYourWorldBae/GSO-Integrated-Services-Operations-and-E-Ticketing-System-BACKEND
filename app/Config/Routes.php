@@ -31,16 +31,10 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
     $routes->get('projects',          'TicketController::getProjects', ['filter' => 'throttle:60,60']);
     $routes->get('projects/archives', 'TicketController::getProjectArchives', ['filter' => 'throttle:60,60']);
 
-    // Public Avatar & Institutional ID Card / Selfie / Signature Stream
-    $routes->get('auth/avatar/(:segment)',    'UserProfileController::getAvatar/$1');
-    $routes->get('auth/signature/(:segment)', 'UserProfileController::getSignature/$1');
-    $routes->get('auth/id-card/(:segment)',   'UserProfileController::getIdCard/$1');
-    $routes->get('auth/id-selfie/(:segment)', 'UserProfileController::getIdSelfie/$1');
+    // System Maintenance Status (Public, throttled)
+    $routes->get('auth/maintenance-status',   'AuthController::maintenanceStatus', ['filter' => 'throttle:60,60']);
 
-    // System Maintenance Status (Public)
-    $routes->get('auth/maintenance-status',   'AuthController::maintenanceStatus');
-
-    // System Health & Connectivity Probe
+    // System Health & Connectivity Probe (Public, throttled)
     $routes->get('health', function() {
         return response()->setStatusCode(200)->setJSON([
             'status'    => 'ok',
@@ -48,7 +42,7 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
             'timestamp' => time(),
             'service'   => 'GSO E-Ticketing System API'
         ]);
-    });
+    }, ['filter' => 'throttle:60,60']);
 
     // --------------------------------------------------------------------------
     // 2. PROTECTED ROUTES (Require JWT & Rate Limiting)
@@ -64,6 +58,8 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
         $routes->post('auth/change-password', 'UserProfileController::changePassword');
         $routes->post('auth/avatar',          'UserProfileController::uploadAvatar');
         $routes->get('auth/avatar/(:segment)','UserProfileController::getAvatar/$1');
+        $routes->get('auth/id-card/(:segment)','UserProfileController::getIdCard/$1');
+        $routes->get('auth/id-selfie/(:segment)','UserProfileController::getIdSelfie/$1');
         $routes->post('auth/signature',          'UserProfileController::uploadSignature');
         $routes->delete('auth/signature',        'UserProfileController::deleteSignature');
         $routes->get('auth/signature/(:segment)','UserProfileController::getSignature/$1');
@@ -186,8 +182,8 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
 
         // -- Personnel Dashboard (Worker, Admin, Superadmin) --
         // NOTE: Static routes must precede wildcard /personnel/(:segment)
-        $routes->get('personnel/my-dashboard',             'PersonnelController::myDashboard',        ['filter' => 'role:worker,employee,staff,student,admin,director,superadmin']);
-        $routes->get('worker/dashboard',                   'PersonnelController::myDashboard',        ['filter' => 'role:worker,employee,staff,student,admin,director,superadmin']);
+        $routes->get('personnel/my-dashboard',             'PersonnelController::myDashboard',        ['filter' => 'role:worker,admin,director,superadmin']);
+        $routes->get('worker/dashboard',                   'PersonnelController::myDashboard',        ['filter' => 'role:worker,admin,director,superadmin']);
         $routes->post('personnel/(:segment)/create-account', 'PersonnelController::createAccount/$1', ['filter' => 'role:admin,superadmin']);
 
         // -- Personnel (Admin) --
@@ -256,8 +252,8 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
         $routes->post('superadmin/backups/seed-snapshots',      'BackupController::seedSnapshots',            ['filter' => 'role:superadmin']);
         $routes->get('superadmin/backups/gdrive-status',        'BackupController::getGoogleDriveStatus',     ['filter' => 'role:superadmin']);
         $routes->post('superadmin/backups/gdrive-config',       'BackupController::updateGoogleDriveConfig',  ['filter' => 'role:superadmin']);
-        $routes->get('superadmin/backups/gdrive-oauth-url',     'BackupController::getGoogleOAuthUrl',        ['filter' => 'role:superadmin']);
-        $routes->get('superadmin/backups/google-oauth-callback','BackupController::googleOAuthCallback');
+        $routes->post('superadmin/backups/gdrive-oauth-url',    'BackupController::getGoogleOAuthUrl',        ['filter' => 'role:superadmin']);
+        $routes->get('superadmin/backups/google-oauth-callback','BackupController::googleOAuthCallback',      ['filter' => 'role:superadmin']);
 
         // -- System Settings & Resend.com Email Integration (Superadmin) --
         $routes->get('settings/resend',        'SystemSettingController::getResendConfig',    ['filter' => 'role:superadmin']);

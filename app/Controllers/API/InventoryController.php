@@ -3,8 +3,8 @@
 namespace App\Controllers\API;
 
 use App\Controllers\BaseController;
+use App\Models\AccountActivityLogModel;
 use App\Models\InventoryItemModel;
-use App\Models\TicketLogModel;
 use CodeIgniter\HTTP\ResponseInterface;
 use Config\Database;
 
@@ -19,12 +19,12 @@ use Config\Database;
 class InventoryController extends BaseController
 {
     private InventoryItemModel $inventoryModel;
-    private TicketLogModel $logModel;
+    private AccountActivityLogModel $activityLogModel;
 
     public function __construct()
     {
-        $this->inventoryModel = new InventoryItemModel();
-        $this->logModel       = new TicketLogModel();
+        $this->inventoryModel   = new InventoryItemModel();
+        $this->activityLogModel = new AccountActivityLogModel();
     }
 
     private function resolveTargetUnitId(?string $unitParam = null): int
@@ -150,7 +150,13 @@ class InventoryController extends BaseController
             return $this->errorResponse('Failed to create inventory item.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
-        $this->logModel->logAction('inventory-' . $id, $this->currentUserId(), 'Inventory Created', "Created inventory item: {$name} (Unit: {$targetUnitId}, Category: {$category}, Qty: {$quantityTotal})");
+        $this->activityLogModel->logEvent([
+            'actor_id'   => $this->currentUserId(),
+            'event_type' => 'INVENTORY_CREATED',
+            'severity'   => 'info',
+            'details'    => "Created inventory item #{$id}: {$name} (Unit: {$targetUnitId}, Category: {$category}, Qty: {$quantityTotal})",
+            'metadata'   => ['inventory_id' => $id, 'unit_id' => $targetUnitId, 'category' => $category, 'quantity_total' => $quantityTotal],
+        ]);
 
         return $this->successResponse('Inventory item created successfully.', ['item' => $this->inventoryModel->find($id)], ResponseInterface::HTTP_CREATED);
     }
@@ -161,17 +167,23 @@ class InventoryController extends BaseController
      */
     public function update(int $id): ResponseInterface
     {
-        $item = $this->inventoryModel->find($id);
+        $db = Database::connect();
+        $db->transStart();
+
+        $item = $db->query('SELECT * FROM inventory_items WHERE id = ? FOR UPDATE', [$id])->getRowArray();
         if (!$item) {
+            $db->transRollback();
             return $this->notFoundResponse('Inventory item');
         }
 
         if ($forbidden = $this->assertUnitAccess((int) $item['unit_id'])) {
+            $db->transRollback();
             return $forbidden;
         }
 
         $role = $this->currentUserRole();
         if (!in_array($role, ['admin', 'superadmin'], true)) {
+            $db->transRollback();
             return $this->forbiddenResponse('You do not have permission to update inventory items.');
         }
 
@@ -220,7 +232,7 @@ class InventoryController extends BaseController
                     $diff = $newQty - (int) $oldValue;
                     $updateData['quantity_total'] = $newQty;
                     $updateData['quantity_available'] = max(0, (int) $item['quantity_available'] + $diff);
-                    $changedFields[] = "quantity_total: {$oldValue} -> {$newValue} (available adjusted by {$diff})";
+                    $changedFields[] = "quantity_total: {$oldValue} -> {$newQty} (available adjusted by {$diff})";
                     continue;
                 }
 
@@ -240,12 +252,24 @@ class InventoryController extends BaseController
         }
 
         if (empty($updateData) || count($updateData) === 1) {
+            $db->transComplete();
             return $this->successResponse('No changes made.', ['item' => $item]);
         }
 
         $this->inventoryModel->update($id, $updateData);
+        $db->transComplete();
 
-        $this->logModel->logAction('inventory-' . $id, $this->currentUserId(), 'Inventory Updated', implode('; ', $changedFields));
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to update inventory item.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        $this->activityLogModel->logEvent([
+            'actor_id'   => $this->currentUserId(),
+            'event_type' => 'INVENTORY_UPDATED',
+            'severity'   => 'info',
+            'details'    => "Updated inventory item #{$id}: " . implode('; ', $changedFields),
+            'metadata'   => ['inventory_id' => $id, 'changes' => $changedFields],
+        ]);
 
         return $this->successResponse('Inventory item updated successfully.', ['item' => $this->inventoryModel->find($id)]);
     }
@@ -283,13 +307,25 @@ class InventoryController extends BaseController
                 'is_active'  => 0,
                 'updated_at' => date('Y-m-d H:i:s'),
             ]);
-            $this->logModel->logAction('inventory-' . $id, $this->currentUserId(), 'Inventory Deactivated', "Item has active borrowings, set to inactive instead of hard delete.");
+            $this->activityLogModel->logEvent([
+                'actor_id'   => $this->currentUserId(),
+                'event_type' => 'INVENTORY_DEACTIVATED',
+                'severity'   => 'notice',
+                'details'    => "Item #{$id} has active borrowings; set to inactive instead of hard delete.",
+                'metadata'   => ['inventory_id' => $id],
+            ]);
             return $this->successResponse('Inventory item has active borrowings. Set to inactive instead.', ['item' => $this->inventoryModel->find($id)]);
         }
 
         // Hard delete if no active borrowings
         $this->inventoryModel->delete($id);
-        $this->logModel->logAction('inventory-' . $id, $this->currentUserId(), 'Inventory Deleted', "Permanently deleted inventory item: {$item['name']}");
+        $this->activityLogModel->logEvent([
+            'actor_id'   => $this->currentUserId(),
+            'event_type' => 'INVENTORY_DELETED',
+            'severity'   => 'warning',
+            'details'    => "Permanently deleted inventory item #{$id}: {$item['name']}",
+            'metadata'   => ['inventory_id' => $id, 'name' => $item['name']],
+        ]);
 
         return $this->successResponse('Inventory item deleted successfully.');
     }
@@ -300,17 +336,23 @@ class InventoryController extends BaseController
      */
     public function adjustQuantity(int $id): ResponseInterface
     {
-        $item = $this->inventoryModel->find($id);
+        $db = Database::connect();
+        $db->transStart();
+
+        $item = $db->query('SELECT * FROM inventory_items WHERE id = ? FOR UPDATE', [$id])->getRowArray();
         if (!$item) {
+            $db->transRollback();
             return $this->notFoundResponse('Inventory item');
         }
 
         if ($forbidden = $this->assertUnitAccess((int) $item['unit_id'])) {
+            $db->transRollback();
             return $forbidden;
         }
 
         $role = $this->currentUserRole();
         if (!in_array($role, ['admin', 'superadmin'], true)) {
+            $db->transRollback();
             return $this->forbiddenResponse('You do not have permission to adjust inventory quantity.');
         }
 
@@ -318,6 +360,7 @@ class InventoryController extends BaseController
         $newQuantity = (int) ($body['new_quantity'] ?? 0);
 
         if ($newQuantity < 0 || $newQuantity > (int) $item['quantity_total']) {
+            $db->transRollback();
             return $this->errorResponse("Invalid quantity. Must be between 0 and {$item['quantity_total']}.", ['new_quantity' => ['Invalid quantity.']], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
@@ -326,8 +369,19 @@ class InventoryController extends BaseController
             'quantity_available' => $newQuantity,
             'updated_at'         => date('Y-m-d H:i:s'),
         ]);
+        $db->transComplete();
 
-        $this->logModel->logAction('inventory-' . $id, $this->currentUserId(), 'Quantity Adjusted', "Available quantity changed from {$oldAvailable} to {$newQuantity} (Total: {$item['quantity_total']})");
+        if ($db->transStatus() === false) {
+            return $this->errorResponse('Failed to adjust quantity.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        $this->activityLogModel->logEvent([
+            'actor_id'   => $this->currentUserId(),
+            'event_type' => 'INVENTORY_QUANTITY_ADJUSTED',
+            'severity'   => 'info',
+            'details'    => "Inventory item #{$id} available quantity changed from {$oldAvailable} to {$newQuantity} (Total: {$item['quantity_total']})",
+            'metadata'   => ['inventory_id' => $id, 'old_available' => $oldAvailable, 'new_available' => $newQuantity],
+        ]);
 
         return $this->successResponse('Quantity adjusted successfully.', [
             'item' => $this->inventoryModel->find($id),

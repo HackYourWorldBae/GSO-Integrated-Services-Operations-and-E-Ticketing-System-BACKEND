@@ -48,28 +48,13 @@ class RoleGuardFilter implements FilterInterface
         $permissionModel = new \App\Models\RolePermissionModel();
 
         if (!in_array($currentRole, $arguments, true)) {
-            // Check dynamic capability matrix for cross-role delegations
-            $hasDynamicAccess = false;
-            // Admin accessing Director analytics
-            if ($currentRole === 'admin' && in_array('director', $arguments, true)) {
-                $hasDynamicAccess = $permissionModel->hasPermission($currentRole, 'reports.view');
-            }
-
-            // Admin or Director accessing Superadmin account management
-            if (in_array($currentRole, ['admin', 'director'], true) && in_array('superadmin', $arguments, true)) {
-                $hasDynamicAccess = $permissionModel->hasPermission($currentRole, 'users.provision')
-                                 || $permissionModel->hasPermission($currentRole, 'system.matrix_control');
-            }
-
-            if (!$hasDynamicAccess) {
-                return Services::response()
-                    ->setStatusCode(ResponseInterface::HTTP_FORBIDDEN)
-                    ->setJSON([
-                        'status'  => false,
-                        'message' => "Access denied. Required role(s): " . implode(', ', $arguments) . ". Your role: {$currentRole}.",
-                        'code'    => 'FORBIDDEN',
-                    ]);
-            }
+            return Services::response()
+                ->setStatusCode(ResponseInterface::HTTP_FORBIDDEN)
+                ->setJSON([
+                    'status'  => false,
+                    'message' => "Access denied. Required role(s): " . implode(', ', $arguments) . ". Your role: {$currentRole}.",
+                    'code'    => 'FORBIDDEN',
+                ]);
         }
 
         // Check explicit feature restrictions if disabled in the matrix
@@ -78,7 +63,7 @@ class RoleGuardFilter implements FilterInterface
             $method = strtolower($request->getMethod());
 
             // Mutating personnel/roster operations require explicit management permissions
-            if (in_array($method, ['post', 'put', 'delete'], true)) {
+            if (in_array($method, ['post', 'put', 'patch', 'delete'], true)) {
                 if (!$permissionModel->hasPermission($currentRole, 'personnel.manage')) {
                     return Services::response()
                         ->setStatusCode(ResponseInterface::HTTP_FORBIDDEN)

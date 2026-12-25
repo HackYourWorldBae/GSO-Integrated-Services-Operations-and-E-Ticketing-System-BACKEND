@@ -35,13 +35,12 @@ class BackupController extends BaseController
     /**
      * List all database backups, aggregate statistics, and Google Drive connection status.
      * GET /api/v1/superadmin/backups
+     * Strictly read-only: scheduled backups are executed via CLI cron (`backup:auto`)
+     * or async POST /superadmin/backups/auto-run triggered by the UI when schedule.is_due is true.
      */
     public function index(): ResponseInterface
     {
         try {
-            // Check if automated scheduled backup is due and execute
-            $this->backupService->checkAndExecuteScheduledBackup($this->currentUserId());
-
             $backups  = $this->backupModel->getBackupsWithUser();
             $stats    = $this->backupModel->getBackupStats();
             $schedule = $this->backupService->getScheduleConfig();
@@ -52,7 +51,25 @@ class BackupController extends BaseController
             }
             unset($b);
 
-            $gdriveTest  = $this->driveService->testConnection();
+            // Cache external Google Drive connection probe for 60s to keep GET fast
+            $driveCacheKey = 'gdrive_connection_status';
+            $gdriveTest = null;
+            try {
+                $cachedDrive = cache()->get($driveCacheKey);
+                if (is_array($cachedDrive) && array_key_exists('success', $cachedDrive)) {
+                    $gdriveTest = $cachedDrive;
+                }
+            } catch (Throwable $e) {
+                // fall through
+            }
+            if ($gdriveTest === null) {
+                $gdriveTest = $this->driveService->testConnection();
+                try {
+                    cache()->save($driveCacheKey, $gdriveTest, 60);
+                } catch (Throwable $e) {
+                    // non-fatal
+                }
+            }
             $folderId    = $this->settingModel->getSetting('google_drive_folder_id', env('GOOGLE_DRIVE_FOLDER_ID') ?: '');
             $authType    = $this->driveService->getAuthType();
             $backendUrl  = rtrim(env('app.baseURL', config('App')->baseURL ?? 'http://localhost:8080'), '/');
@@ -102,7 +119,7 @@ class BackupController extends BaseController
             ]);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::index error: ' . $e->getMessage());
-            return $this->errorResponse('Failed to retrieve backups: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Failed to retrieve backups.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -129,7 +146,7 @@ class BackupController extends BaseController
             ], ResponseInterface::HTTP_CREATED);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::create error: ' . $e->getMessage());
-            return $this->errorResponse('Failed to initiate backup: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Failed to initiate backup.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -174,7 +191,7 @@ class BackupController extends BaseController
             return $this->successResponse($result['message']);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::restore error: ' . $e->getMessage());
-            return $this->errorResponse('Restoration failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Restoration failed due to an internal error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -216,12 +233,12 @@ class BackupController extends BaseController
             return $this->successResponse($result['message']);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::restoreLatest error: ' . $e->getMessage());
-            return $this->errorResponse('Restoration failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Restoration failed due to an internal error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
     /**
-     * Restore database from an uploaded SQL dump file.
+     * Restore database and/or media from an uploaded .gsobak snapshot archive.
      * POST /api/v1/superadmin/backups/restore-upload
      */
     public function restoreUpload(): ResponseInterface
@@ -247,16 +264,16 @@ class BackupController extends BaseController
             $file = $this->request->getFile('backup_file');
             if (!$file || !$file->isValid()) {
                 return $this->errorResponse(
-                    $file ? $file->getErrorString() : 'No SQL file uploaded.',
+                    $file ? $file->getErrorString() : 'No backup file uploaded.',
                     [],
                     ResponseInterface::HTTP_BAD_REQUEST
                 );
             }
 
             $extension = strtolower($file->getClientExtension());
-            if ($extension !== 'sql') {
+            if ($extension !== 'gsobak') {
                 return $this->errorResponse(
-                    'Invalid file type. Only standard .sql dump files are accepted.',
+                    'Invalid file type. Only signed, encrypted GSO system backup archives (.gsobak) are accepted.',
                     [],
                     ResponseInterface::HTTP_BAD_REQUEST
                 );
@@ -276,7 +293,7 @@ class BackupController extends BaseController
             return $this->successResponse($result['message']);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::restoreUpload error: ' . $e->getMessage());
-            return $this->errorResponse('Upload restoration failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Upload restoration failed due to an internal error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -309,7 +326,7 @@ class BackupController extends BaseController
             return $this->response->download($filePath, null)->setFileName($backup['file_name']);
         } catch (Throwable $e) {
             log_message('error', 'BackupController::download error: ' . $e->getMessage());
-            return $this->errorResponse('Download failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Download failed due to an internal error.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -330,7 +347,8 @@ class BackupController extends BaseController
                 'web_link' => $result['web_link'] ?? null,
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Google Drive sync failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::syncGoogleDrive error: ' . $e->getMessage());
+            return $this->errorResponse('Google Drive sync failed.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -350,7 +368,8 @@ class BackupController extends BaseController
 
             return $this->successResponse($result['message']);
         } catch (Throwable $e) {
-            return $this->errorResponse('Deletion failed: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::delete error: ' . $e->getMessage());
+            return $this->errorResponse('Deletion failed.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -366,14 +385,15 @@ class BackupController extends BaseController
 
     /**
      * Generate Google OAuth Authorization URL for Superadmin to authenticate personal Google Drive.
-     * GET /api/v1/superadmin/backups/gdrive-oauth-url
+     * POST /api/v1/superadmin/backups/gdrive-oauth-url
      */
     public function getGoogleOAuthUrl(): ResponseInterface
     {
         try {
-            $clientId     = trim((string) ($this->request->getGet('client_id') ?? ''));
-            $clientSecret = trim((string) ($this->request->getGet('client_secret') ?? ''));
-            $folderId     = trim((string) ($this->request->getGet('folder_id') ?? ''));
+            $body         = $this->request->getJSON(true) ?? [];
+            $clientId     = trim((string) ($body['client_id'] ?? ''));
+            $clientSecret = trim((string) ($body['client_secret'] ?? ''));
+            $folderId     = trim((string) ($body['folder_id'] ?? ''));
 
             if (empty($clientId)) {
                 $clientId = (string) ($this->settingModel->getSetting('google_drive_client_id') ?? '');
@@ -389,7 +409,7 @@ class BackupController extends BaseController
                 return $this->errorResponse('Google OAuth Client ID and Client Secret are required before authorizing.', [], ResponseInterface::HTTP_BAD_REQUEST);
             }
 
-            // Persist clientId and clientSecret so callback can use them
+            // Persist clientId and encrypted clientSecret so callback can use them
             $this->settingModel->setSetting('google_drive_client_id', $clientId, 'Google OAuth 2.0 Client ID');
             $this->settingModel->setSetting('google_drive_client_secret', $clientSecret, 'Google OAuth 2.0 Client Secret');
             if (!empty($folderId)) {
@@ -399,11 +419,16 @@ class BackupController extends BaseController
             $backendUrl  = rtrim(env('app.baseURL', config('App')->baseURL ?? 'http://localhost:8080'), '/');
             $redirectUri = $backendUrl . '/api/v1/superadmin/backups/google-oauth-callback';
 
-            $stateData = json_encode([
-                'folder_id' => $folderId,
-                'time'      => time(),
-            ]);
-            $state = base64_encode($stateData);
+            // Cryptographically random, single-use, server-stored CSRF state nonce bound to current Superadmin
+            $state = bin2hex(random_bytes(32));
+            \Config\Services::cache()->save(
+                'gdrive_oauth_state_' . $state,
+                [
+                    'user_id'   => (string) $this->currentUserId(),
+                    'folder_id' => $folderId,
+                ],
+                600
+            );
 
             $authUrl = $this->driveService->createOAuthAuthUrl($clientId, $clientSecret, $redirectUri, $state);
 
@@ -412,7 +437,8 @@ class BackupController extends BaseController
                 'redirect_uri' => $redirectUri,
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed generating OAuth URL: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::getGoogleOAuthUrl error: ' . $e->getMessage());
+            return $this->errorResponse('Failed generating OAuth URL.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -430,11 +456,24 @@ class BackupController extends BaseController
             return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode($desc));
         }
 
-        $code  = $this->request->getGet('code');
-        $state = $this->request->getGet('state');
+        $code  = (string) ($this->request->getGet('code') ?? '');
+        $state = (string) ($this->request->getGet('state') ?? '');
 
-        if (empty($code)) {
+        if ($code === '') {
             return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode('Missing OAuth authorization code from Google.'));
+        }
+
+        if ($state === '' || !ctype_xdigit($state) || strlen($state) !== 64) {
+            return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode('Invalid or missing OAuth state nonce.'));
+        }
+
+        $cache    = \Config\Services::cache();
+        $cacheKey = 'gdrive_oauth_state_' . $state;
+        $cached   = $cache->get($cacheKey);
+        $cache->delete($cacheKey); // Single-use consumption
+
+        if (!is_array($cached) || empty($cached['user_id']) || (string) $cached['user_id'] !== (string) $this->currentUserId()) {
+            return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode('Invalid or expired OAuth state nonce. Please restart authorization.'));
         }
 
         try {
@@ -462,17 +501,18 @@ class BackupController extends BaseController
 
             $this->settingModel->setSetting('google_drive_auth_type', 'oauth', 'Active Google Drive Authentication Method');
 
-            // Parse state for folder_id if present
-            if (!empty($state)) {
-                $decodedState = json_decode(base64_decode($state), true);
-                if (is_array($decodedState) && !empty($decodedState['folder_id'])) {
-                    $this->settingModel->setSetting('google_drive_folder_id', trim($decodedState['folder_id']), 'Target Google Drive Folder ID');
-                }
+            if (!empty($cached['folder_id'])) {
+                $this->settingModel->setSetting('google_drive_folder_id', trim((string) $cached['folder_id']), 'Target Google Drive Folder ID');
             }
 
-            // Test connection to populate account email
+            // Test connection to populate account email & refresh cache
             $newService   = new GoogleDriveService();
             $test         = $newService->testConnection();
+            try {
+                cache()->save('gdrive_connection_status', $test, 60);
+            } catch (Throwable $ce) {
+                // non-fatal
+            }
             $accountEmail = $test['account_email'] ?? '';
 
             $redirectParam = 'oauth_success=1';
@@ -482,7 +522,8 @@ class BackupController extends BaseController
 
             return redirect()->to($frontendUrl . '/superadmin/backups?' . $redirectParam);
         } catch (Throwable $e) {
-            return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode($e->getMessage()));
+            log_message('error', 'BackupController::googleOAuthCallback error: ' . $e->getMessage());
+            return redirect()->to($frontendUrl . '/superadmin/backups?oauth_error=' . urlencode('OAuth callback failed due to an internal error.'));
         }
     }
 
@@ -528,7 +569,6 @@ class BackupController extends BaseController
                             $jsonRaw,
                             'Google Cloud Service Account JSON credentials'
                         );
-                        file_put_contents(WRITEPATH . 'google_service_account.json', $jsonRaw);
                     } elseif (!empty($decoded['web']) || !empty($decoded['installed'])) {
                         $oauthData    = $decoded['web'] ?? $decoded['installed'];
                         $authType     = 'oauth';
@@ -563,15 +603,21 @@ class BackupController extends BaseController
                 $this->settingModel->setSetting('google_drive_auth_type', 'oauth', 'Active Google Drive Authentication Method');
             }
 
-            // Re-instantiate service to test
+            // Re-instantiate service to test & refresh cache
             $newService = new GoogleDriveService();
             $testResult = $newService->testConnection();
+            try {
+                cache()->save('gdrive_connection_status', $testResult, 60);
+            } catch (Throwable $ce) {
+                // non-fatal
+            }
 
             return $this->successResponse('Google Drive configuration updated successfully.', [
                 'test' => $testResult,
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed to update Google Drive configuration: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::updateGoogleDriveConfig error: ' . $e->getMessage());
+            return $this->errorResponse('Failed to update Google Drive configuration.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -587,7 +633,8 @@ class BackupController extends BaseController
                 'schedule' => $config,
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed to retrieve backup schedule: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::getSchedule error: ' . $e->getMessage());
+            return $this->errorResponse('Failed to retrieve backup schedule.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -611,7 +658,8 @@ class BackupController extends BaseController
                 'schedule' => $newConfig,
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed to update backup schedule: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::updateSchedule error: ' . $e->getMessage());
+            return $this->errorResponse('Failed to update backup schedule.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -637,7 +685,8 @@ class BackupController extends BaseController
                 'schedule' => $this->backupService->getScheduleConfig(),
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed to run automated backup: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::runAutoBackup error: ' . $e->getMessage());
+            return $this->errorResponse('Failed to run automated backup.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -659,7 +708,8 @@ class BackupController extends BaseController
                 'total_count'   => $result['total_count'],
             ]);
         } catch (Throwable $e) {
-            return $this->errorResponse('Failed to generate baseline snapshots: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            log_message('error', 'BackupController::seedSnapshots error: ' . $e->getMessage());
+            return $this->errorResponse('Failed to generate baseline snapshots.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 }

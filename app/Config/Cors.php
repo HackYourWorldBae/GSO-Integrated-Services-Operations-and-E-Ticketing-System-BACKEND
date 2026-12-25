@@ -16,10 +16,7 @@ use CodeIgniter\Config\BaseConfig;
 class Cors extends BaseConfig
 {
     public array $default = [
-        'allowedOrigins' => [
-            'http://localhost:5173',
-            'http://localhost:4173',
-        ],
+        'allowedOrigins' => [],
 
         'allowedOriginsPatterns' => [],
 
@@ -40,10 +37,32 @@ class Cors extends BaseConfig
     {
         parent::__construct();
 
-        // Dynamically add production FRONTEND_URL if set in .env
+        // Allow local dev origins ONLY outside production
+        if (!defined('ENVIRONMENT') || ENVIRONMENT !== 'production') {
+            $this->default['allowedOrigins'] = [
+                'http://localhost:5173',
+                'http://localhost:4173',
+            ];
+        }
+
+        // Dynamically add production APP_FRONTEND_URL if set in .env
         $productionUrl = env('APP_FRONTEND_URL');
-        if (!empty($productionUrl) && !in_array($productionUrl, $this->default['allowedOrigins'], true)) {
-            $this->default['allowedOrigins'][] = rtrim($productionUrl, '/');
+        if (!empty($productionUrl)) {
+            $normalized = rtrim((string) $productionUrl, '/');
+            if (!in_array($normalized, $this->default['allowedOrigins'], true)) {
+                $this->default['allowedOrigins'][] = $normalized;
+            }
+        }
+
+        // Optional comma-separated additional allowed origins
+        $extraOrigins = (string) env('CORS_ALLOWED_ORIGINS', '');
+        if ($extraOrigins !== '') {
+            foreach (explode(',', $extraOrigins) as $origin) {
+                $normalized = rtrim(trim($origin), '/');
+                if ($normalized !== '' && !in_array($normalized, $this->default['allowedOrigins'], true)) {
+                    $this->default['allowedOrigins'][] = $normalized;
+                }
+            }
         }
     }
 }

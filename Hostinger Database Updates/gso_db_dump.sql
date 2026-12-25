@@ -5,7 +5,7 @@
 -- 
 -- SAFE UPDATER GUARANTEE:
 -- 1. NEVER drops existing tables holding application or alpha test data.
--- 2. Uses CREATE TABLE IF NOT EXISTS for all 36 system entities.
+-- 2. Uses CREATE TABLE IF NOT EXISTS for all 37 system entities.
 -- 3. Automatically detects and adds missing columns/indexes via sp_gso_upgrade_schema.
 -- 4. Uses INSERT IGNORE & ON DUPLICATE KEY UPDATE to protect existing accounts & settings.
 -- ============================================================================
@@ -92,7 +92,7 @@ BEGIN
         END IF;
 
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'users' AND column_name = 'email_notifications_enabled') THEN
-            ALTER TABLE `users` ADD COLUMN `email_notifications_enabled` TINYINT(1) UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Per-account opt-in for ticket/request email updates' AFTER `is_verified`;
+            ALTER TABLE `users` ADD COLUMN `email_notifications_enabled` TINYINT(1) UNSIGNED NOT NULL DEFAULT 1 COMMENT 'Per-account opt-in for ticket/request email updates' AFTER `is_verified`;
         END IF;
 
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'users' AND column_name = 'is_mfa_enabled') THEN
@@ -312,6 +312,30 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_escalated') THEN
             ALTER TABLE `tickets` ADD INDEX `idx_tickets_escalated` (`is_escalated_to_director`);
         END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_investigating') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_investigating` (`unit_id`, `is_under_investigation`, `is_archived`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_inspection') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_inspection` (`unit_id`, `is_under_inspection`, `is_archived`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_verified_by') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_verified_by` (`verified_by_user_id`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_project_status_sub') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_project_status_sub` (`is_project`, `status`, `submitted_at`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_unit_arch_status') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_unit_arch_status` (`unit_id`, `is_archived`, `status`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'tickets' AND index_name = 'idx_tickets_user_arch_sub') THEN
+            ALTER TABLE `tickets` ADD INDEX `idx_tickets_user_arch_sub` (`user_id`, `is_archived`, `submitted_at`);
+        END IF;
     END IF;
 
     -- ------------------------------------------------------------------------
@@ -455,6 +479,14 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'ticket_logs' AND column_name = 'details') THEN
             ALTER TABLE `ticket_logs` ADD COLUMN `details` TEXT NULL AFTER `action`;
         END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'ticket_logs' AND index_name = 'idx_tlogs_action_ticket_id') THEN
+            ALTER TABLE `ticket_logs` ADD INDEX `idx_tlogs_action_ticket_id` (`action`, `ticket_id`, `id`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'ticket_logs' AND index_name = 'idx_tlogs_created_at') THEN
+            ALTER TABLE `ticket_logs` ADD INDEX `idx_tlogs_created_at` (`created_at`);
+        END IF;
     END IF;
 
     -- ------------------------------------------------------------------------
@@ -466,6 +498,14 @@ BEGIN
         END IF;
         IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'notifications' AND column_name = 'updated_at') THEN
             ALTER TABLE `notifications` ADD COLUMN `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP AFTER `created_at`;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'notifications' AND index_name = 'idx_notifications_user_read_id') THEN
+            ALTER TABLE `notifications` ADD INDEX `idx_notifications_user_read_id` (`user_id`, `is_read`, `id`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'notifications' AND index_name = 'idx_notifications_user_id_desc') THEN
+            ALTER TABLE `notifications` ADD INDEX `idx_notifications_user_id_desc` (`user_id`, `id`);
         END IF;
     END IF;
 
@@ -498,6 +538,16 @@ BEGIN
         UPDATE `ticket_assignments` ta
         INNER JOIN `personnel` p ON ta.personnel_id = p.user_id
         SET ta.personnel_id = p.id;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_db AND table_name = 'ticket_assignments') THEN
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'ticket_assignments' AND index_name = 'idx_ta_personnel_completed') THEN
+            ALTER TABLE `ticket_assignments` ADD INDEX `idx_ta_personnel_completed` (`personnel_id`, `completed_at`);
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'ticket_assignments' AND index_name = 'idx_ta_ticket_completed') THEN
+            ALTER TABLE `ticket_assignments` ADD INDEX `idx_ta_ticket_completed` (`ticket_id`, `completed_at`);
+        END IF;
     END IF;
 
     -- ------------------------------------------------------------------------
@@ -711,6 +761,10 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'borrowing_requests' AND index_name = 'uq_borrowing_ticket') THEN
             ALTER TABLE `borrowing_requests` ADD UNIQUE KEY `uq_borrowing_ticket` (`ticket_id`);
         END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.statistics WHERE table_schema = current_db AND table_name = 'borrowing_requests' AND index_name = 'idx_borrowing_status_return') THEN
+            ALTER TABLE `borrowing_requests` ADD INDEX `idx_borrowing_status_return` (`status`, `expected_return_date`);
+        END IF;
     END IF;
 
     -- Attachments column harmonization
@@ -719,6 +773,10 @@ BEGIN
            AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_attachments' AND column_name = 'borrowing_request_id') THEN
             ALTER TABLE `borrowing_attachments` CHANGE COLUMN `request_id` `borrowing_request_id` INT(11) UNSIGNED NOT NULL;
         END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_attachments' AND column_name = 'attachment_type') THEN
+            ALTER TABLE `borrowing_attachments` ADD COLUMN `attachment_type` ENUM('usage_photos','event_documents','project_docs','others') NOT NULL DEFAULT 'others';
+        END IF;
     END IF;
 
     -- History column harmonization
@@ -726,6 +784,22 @@ BEGIN
         IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'request_id')
            AND NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'borrowing_request_id') THEN
             ALTER TABLE `borrowing_history` CHANGE COLUMN `request_id` `borrowing_request_id` INT(11) UNSIGNED NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'performed_by') THEN
+            ALTER TABLE `borrowing_history` ADD COLUMN `performed_by` VARCHAR(36) NULL DEFAULT NULL;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'details') THEN
+            ALTER TABLE `borrowing_history` ADD COLUMN `details` TEXT NULL DEFAULT NULL;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'previous_status') THEN
+            ALTER TABLE `borrowing_history` ADD COLUMN `previous_status` VARCHAR(50) NULL DEFAULT NULL;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'borrowing_history' AND column_name = 'new_status') THEN
+            ALTER TABLE `borrowing_history` ADD COLUMN `new_status` VARCHAR(50) NULL DEFAULT NULL;
         END IF;
     END IF;
 
@@ -761,6 +835,30 @@ BEGIN
 
         -- Harmonize category ENUM to support tools, equipment, plants, materials, and others
         ALTER TABLE `inventory_items` MODIFY COLUMN `category` ENUM('tools','equipment','plants','materials','others') NOT NULL DEFAULT 'tools';
+    END IF;
+
+    -- ------------------------------------------------------------------------
+    -- 19. USER MFA CHALLENGES SECURITY HARDENING (Security Audit H8)
+    -- ------------------------------------------------------------------------
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_db AND table_name = 'user_mfa_challenges') THEN
+        IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'user_mfa_challenges' AND column_name = 'otp_code') THEN
+            ALTER TABLE `user_mfa_challenges` MODIFY COLUMN `otp_code` VARCHAR(128) NOT NULL;
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'user_mfa_challenges' AND column_name = 'purpose') THEN
+            ALTER TABLE `user_mfa_challenges` ADD COLUMN `purpose` VARCHAR(32) NOT NULL DEFAULT 'login';
+        END IF;
+
+        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_db AND table_name = 'user_mfa_challenges' AND column_name = 'resend_count') THEN
+            ALTER TABLE `user_mfa_challenges` ADD COLUMN `resend_count` INT(10) UNSIGNED NOT NULL DEFAULT 0;
+        END IF;
+    END IF;
+
+    -- ------------------------------------------------------------------------
+    -- 20. SPECIAL HOLIDAYS LEGACY TYPE CLEANUP (Performance Audit B4)
+    -- ------------------------------------------------------------------------
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_db AND table_name = 'special_holidays') THEN
+        DELETE FROM `special_holidays` WHERE `type` IN ('regular', 'local_suspension');
     END IF;
 
 END $$
@@ -818,6 +916,7 @@ CREATE TABLE IF NOT EXISTS `users` (
   `status` enum('Active','Pending','Rejected','Suspended','Archived') NOT NULL DEFAULT 'Active',
   `is_verified` tinyint(1) NOT NULL DEFAULT 1,
   `email_notifications_enabled` tinyint(1) UNSIGNED NOT NULL DEFAULT 1 COMMENT 'Per-account opt-in for ticket/request email updates (SSU alerts, dispatch, etc.)',
+  `is_mfa_enabled` tinyint(1) UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Optional two-factor authentication via email OTP (0: disabled, 1: enabled)',
   `failed_login_attempts` int(10) UNSIGNED NOT NULL DEFAULT 0,
   `lockout_until` datetime DEFAULT NULL,
   `last_login_at` datetime DEFAULT NULL,
@@ -949,6 +1048,7 @@ CREATE TABLE IF NOT EXISTS `borrowing_requests` (
   KEY `idx_borrowing_inventory` (`assigned_inventory_id`),
   KEY `idx_borrowing_status` (`status`),
   KEY `idx_borrowing_dates` (`date_needed`, `expected_return_date`),
+  KEY `idx_borrowing_status_return` (`status`, `expected_return_date`),
   CONSTRAINT `fk_borrowing_ticket` FOREIGN KEY (`ticket_id`) REFERENCES `tickets` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_borrowing_inventory` FOREIGN KEY (`assigned_inventory_id`) REFERENCES `inventory_items` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_borrowing_picked_by` FOREIGN KEY (`picked_up_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
@@ -963,6 +1063,7 @@ CREATE TABLE IF NOT EXISTS `borrowing_attachments` (
   `file_path` varchar(500) NOT NULL,
   `file_type` varchar(100) DEFAULT NULL,
   `file_size_bytes` int(11) UNSIGNED DEFAULT NULL,
+  `attachment_type` enum('usage_photos','event_documents','project_docs','others') NOT NULL DEFAULT 'others',
   `uploaded_at` timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_b_att_request` (`borrowing_request_id`),
@@ -975,6 +1076,9 @@ CREATE TABLE IF NOT EXISTS `borrowing_history` (
   `borrowing_request_id` int(11) UNSIGNED NOT NULL,
   `action` varchar(100) NOT NULL,
   `performed_by` varchar(36) DEFAULT NULL,
+  `details` text DEFAULT NULL,
+  `previous_status` varchar(50) DEFAULT NULL,
+  `new_status` varchar(50) DEFAULT NULL,
   `notes` text DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
   PRIMARY KEY (`id`),
@@ -1061,10 +1165,16 @@ CREATE TABLE IF NOT EXISTS `tickets` (
   KEY `idx_tickets_user` (`user_id`),
   KEY `idx_tickets_unit_status` (`unit_id`,`status`),
   KEY `idx_tickets_archived` (`is_archived`),
+  KEY `idx_tickets_investigating` (`unit_id`,`is_under_investigation`,`is_archived`),
   KEY `idx_tickets_is_under_inspection` (`is_under_inspection`),
+  KEY `idx_tickets_inspection` (`unit_id`,`is_under_inspection`,`is_archived`),
   KEY `idx_tickets_approval_delayed` (`is_approval_delayed`),
   KEY `idx_tickets_escalated` (`is_escalated_to_director`),
+  KEY `idx_tickets_verified_by` (`verified_by_user_id`),
   KEY `idx_tickets_submitted` (`submitted_at`),
+  KEY `idx_tickets_project_status_sub` (`is_project`,`status`,`submitted_at`),
+  KEY `idx_tickets_unit_arch_status` (`unit_id`,`is_archived`,`status`),
+  KEY `idx_tickets_user_arch_sub` (`user_id`,`is_archived`,`submitted_at`),
   CONSTRAINT `fk_tickets_unit` FOREIGN KEY (`unit_id`) REFERENCES `units` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_tickets_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_tickets_reviewer` FOREIGN KEY (`reviewed_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
@@ -1254,6 +1364,8 @@ CREATE TABLE IF NOT EXISTS `ticket_assignments` (
   KEY `idx_assignments_ticket` (`ticket_id`),
   KEY `idx_assignments_personnel` (`personnel_id`),
   KEY `idx_assignments_reassigned_from` (`reassigned_from_id`),
+  KEY `idx_ta_personnel_completed` (`personnel_id`,`completed_at`),
+  KEY `idx_ta_ticket_completed` (`ticket_id`,`completed_at`),
   CONSTRAINT `fk_assignment_personnel` FOREIGN KEY (`personnel_id`) REFERENCES `personnel` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_assignment_reassigned_from` FOREIGN KEY (`reassigned_from_id`) REFERENCES `personnel` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
   CONSTRAINT `fk_assignment_ticket` FOREIGN KEY (`ticket_id`) REFERENCES `tickets` (`id`) ON DELETE CASCADE
@@ -1362,6 +1474,8 @@ CREATE TABLE IF NOT EXISTS `ticket_logs` (
   PRIMARY KEY (`id`),
   KEY `idx_logs_ticket` (`ticket_id`),
   KEY `idx_logs_user` (`user_id`),
+  KEY `idx_tlogs_action_ticket_id` (`action`,`ticket_id`,`id`),
+  KEY `idx_tlogs_created_at` (`created_at`),
   CONSTRAINT `fk_logs_ticket` FOREIGN KEY (`ticket_id`) REFERENCES `tickets` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_logs_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1373,7 +1487,7 @@ CREATE TABLE IF NOT EXISTS `account_activity_logs` (
   `target_user_id` varchar(36) DEFAULT NULL,
   `event_type` varchar(64) NOT NULL,
   `severity` enum('info','notice','warning','critical') NOT NULL DEFAULT 'info',
-  `ip_address` varchar(45) NOT NULL,
+  `ip_address` varchar(45) DEFAULT NULL,
   `user_agent` text DEFAULT NULL,
   `device_summary` varchar(128) DEFAULT NULL,
   `details` text DEFAULT NULL,
@@ -1383,6 +1497,7 @@ CREATE TABLE IF NOT EXISTS `account_activity_logs` (
   KEY `idx_aal_actor` (`actor_id`),
   KEY `idx_aal_target` (`target_user_id`),
   KEY `idx_aal_event` (`event_type`),
+  KEY `idx_aal_severity` (`severity`),
   KEY `idx_aal_created` (`created_at`),
   CONSTRAINT `fk_aal_actor` FOREIGN KEY (`actor_id`) REFERENCES `users` (`id`) ON DELETE SET NULL ON UPDATE CASCADE,
   CONSTRAINT `fk_aal_target` FOREIGN KEY (`target_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL ON UPDATE CASCADE
@@ -1420,6 +1535,8 @@ CREATE TABLE IF NOT EXISTS `notifications` (
   `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
   PRIMARY KEY (`id`),
   KEY `idx_notifications_user` (`user_id`),
+  KEY `idx_notifications_user_read_id` (`user_id`,`is_read`,`id`),
+  KEY `idx_notifications_user_id_desc` (`user_id`,`id`),
   CONSTRAINT `fk_notifications_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -1668,9 +1785,11 @@ CREATE TABLE IF NOT EXISTS `user_mfa_challenges` (
   `id` varchar(36) NOT NULL,
   `user_id` varchar(36) NOT NULL,
   `temp_token` varchar(64) NOT NULL,
-  `otp_code` varchar(10) NOT NULL,
+  `otp_code` varchar(128) NOT NULL,
+  `purpose` varchar(32) NOT NULL DEFAULT 'login',
   `expires_at` datetime NOT NULL,
   `attempts` tinyint(3) UNSIGNED NOT NULL DEFAULT 0,
+  `resend_count` int(10) UNSIGNED NOT NULL DEFAULT 0,
   `ip_address` varchar(45) DEFAULT NULL,
   `user_agent` varchar(255) DEFAULT NULL,
   `created_at` datetime NOT NULL,
@@ -1678,7 +1797,8 @@ CREATE TABLE IF NOT EXISTS `user_mfa_challenges` (
   PRIMARY KEY (`id`),
   KEY `idx_mfa_temp_token` (`temp_token`),
   KEY `idx_mfa_user_id` (`user_id`),
-  KEY `idx_mfa_expires_at` (`expires_at`)
+  KEY `idx_mfa_expires_at` (`expires_at`),
+  CONSTRAINT `fk_mfa_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================================

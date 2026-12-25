@@ -94,7 +94,7 @@ class TicketCollaborationModel extends Model
      * Returns enriched ticket rows joined with requester profile + latest
      * collaboration record for that ticket/unit pair.
      */
-    public function getCollabTickets(int $unitId, string $direction = 'all', string $stage = 'all'): array
+    public function getCollabTickets(int $unitId, string $direction = 'all', string $stage = 'all', ?int $limit = null, ?int $offset = null): array
     {
         $db = \Config\Database::connect();
         $builder = $db->table('ticket_collaborations tc')
@@ -165,6 +165,10 @@ class TicketCollaborationModel extends Model
         $builder->where('(t.is_archived = 0 OR t.is_archived IS NULL)');
         $builder->orderBy('tc.created_at', 'DESC');
 
+        if ($limit !== null) {
+            $builder->limit($limit, $offset ?? 0);
+        }
+
         return $builder->get()->getResultArray();
     }
 
@@ -183,7 +187,7 @@ class TicketCollaborationModel extends Model
     /**
      * Get list of collaborations for a unit (either requesting or collaborating).
      */
-    public function getUnitCollaborations(int $unitId, ?string $direction = 'all'): array
+    public function getUnitCollaborations(int $unitId, ?string $direction = 'all', ?int $limit = null, ?int $offset = null): array
     {
         $db = \Config\Database::connect();
         $builder = $db->table('ticket_collaborations tc')
@@ -208,6 +212,11 @@ class TicketCollaborationModel extends Model
                     ->groupEnd();
         }
 
-        return $builder->orderBy('tc.created_at', 'DESC')->get()->getResultArray();
+        $builder->orderBy('tc.created_at', 'DESC');
+        if ($limit !== null) {
+            $builder->limit($limit, $offset ?? 0);
+        }
+
+        return $builder->get()->getResultArray();
     }
 }

@@ -26,12 +26,15 @@ class JwtAuthFilter implements FilterInterface
 
         // 1. Primary for web clients: Extract from HttpOnly cookie `gso_jwt_token`
         // Enforces browser-wide single session identity and prevents stale client Bearer tokens
-        $token = $request->getCookie('gso_jwt_token');
+        $cookieToken    = $request->getCookie('gso_jwt_token');
+        $usedCookieAuth = !empty($cookieToken);
+        $token          = $cookieToken;
 
         // 2. Secondary fallback: Extract from Authorization header (API / mobile / non-browser clients)
+        $authHeader  = $request->getHeaderLine('Authorization');
+        $bearerToken = $jwt->extractBearerToken($authHeader);
         if (empty($token)) {
-            $authHeader = $request->getHeaderLine('Authorization');
-            $token      = $jwt->extractBearerToken($authHeader);
+            $token = $bearerToken;
         }
 
         if (empty($token)) {
@@ -44,7 +47,40 @@ class JwtAuthFilter implements FilterInterface
                 ]);
         }
 
-        $result = $jwt->validateToken($token);
+        // CSRF defense for cookie-authenticated state-changing requests
+        $method = strtoupper($request->getMethod());
+        if ($usedCookieAuth && in_array($method, ['POST', 'PUT', 'PATCH', 'DELETE'], true)) {
+            $xRequestedWith = $request->getHeaderLine('X-Requested-With');
+            if ($xRequestedWith !== 'XMLHttpRequest' && empty($bearerToken)) {
+                return Services::response()
+                    ->setStatusCode(ResponseInterface::HTTP_FORBIDDEN)
+                    ->setJSON([
+                        'status'  => false,
+                        'message' => 'CSRF validation failed: missing required request header.',
+                        'code'    => 'CSRF_VALIDATION_FAILED',
+                    ]);
+            }
+
+            $origin = rtrim(strtolower($request->getHeaderLine('Origin')), '/');
+            if ($origin !== '') {
+                $corsConfig     = config('Cors');
+                $allowedOrigins = array_map(
+                    static fn($o) => rtrim(strtolower((string) $o), '/'),
+                    $corsConfig->default['allowedOrigins'] ?? []
+                );
+                if (!in_array($origin, $allowedOrigins, true)) {
+                    return Services::response()
+                        ->setStatusCode(ResponseInterface::HTTP_FORBIDDEN)
+                        ->setJSON([
+                            'status'  => false,
+                            'message' => 'CSRF validation failed: untrusted request origin.',
+                            'code'    => 'CSRF_VALIDATION_FAILED',
+                        ]);
+                }
+            }
+        }
+
+        $result = $jwt->validateToken($token, 'access');
 
         if (!$result['valid']) {
             return Services::response()
@@ -60,25 +96,30 @@ class JwtAuthFilter implements FilterInterface
         $userId  = $payload['id'] ?? null;
         $sid     = $payload['sid'] ?? null;
 
-        // 3. Enforce "One Session Per User"
-        if ($userId && $sid) {
-            $userSessionModel = new UserSessionModel();
-            if (!$userSessionModel->isValidSession($userId, $sid)) {
-                $response = Services::response()
-                    ->setStatusCode(ResponseInterface::HTTP_UNAUTHORIZED)
-                    ->setJSON([
-                        'status'  => false,
-                        'message' => 'Your session has ended because this account was logged in from another device or location.',
-                        'code'    => 'SESSION_SUPERSEDED',
-                    ]);
+        // 3. Enforce "One Session Per User" — require both userId and sid
+        if (empty($userId) || empty($sid)) {
+            return Services::response()
+                ->setStatusCode(ResponseInterface::HTTP_UNAUTHORIZED)
+                ->setJSON([
+                    'status'  => false,
+                    'message' => 'Invalid session claims in token.',
+                    'code'    => 'TOKEN_INVALID',
+                ]);
+        }
 
-                // Clear the superseded cookie from the browser
-                $response->deleteCookie('gso_jwt_token', '', '/', '');
-                return $response;
-            }
+        $userSessionModel = new UserSessionModel();
+        if (!$userSessionModel->validateAndTouchSession((string) $userId, (string) $sid)) {
+            $response = Services::response()
+                ->setStatusCode(ResponseInterface::HTTP_UNAUTHORIZED)
+                ->setJSON([
+                    'status'  => false,
+                    'message' => 'Your session has ended because this account was logged in from another device or location.',
+                    'code'    => 'SESSION_SUPERSEDED',
+                ]);
 
-            // Touch last_activity periodically
-            $userSessionModel->touchSession($userId, $sid);
+            // Clear the superseded cookie from the browser
+            $response->deleteCookie('gso_jwt_token', '', '/', '');
+            return $response;
         }
 
         // 4. Enforce Maintenance Mode Lockout for non-superadmins

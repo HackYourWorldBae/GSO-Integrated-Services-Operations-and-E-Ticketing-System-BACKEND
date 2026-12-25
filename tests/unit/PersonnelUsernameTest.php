@@ -61,13 +61,17 @@ final class PersonnelUsernameTest extends CIUnitTestCase
 
     public function testAddUsernameMigrationExistsAndIsValid(): void
     {
-        $migrationFile = APPPATH . 'Database/Migrations/2026_10_11_000001_AddUsernameToUsersTable.php';
-        $this->assertFileExists($migrationFile, 'Migration file for adding username must exist');
+        $migrationFile = APPPATH . 'Database/Migrations/2026-07-17-000002_CreateUsersTable.php';
+        $this->assertFileExists($migrationFile, 'Consolidated users migration file must exist');
 
         require_once $migrationFile;
         $this->assertTrue(
-            class_exists('App\Database\Migrations\AddUsernameToUsersTable'),
-            'AddUsernameToUsersTable migration class must exist'
+            class_exists('App\Database\Migrations\CreateUsersTable'),
+            'CreateUsersTable migration class must exist'
         );
+
+        $contents = file_get_contents($migrationFile);
+        $this->assertStringContainsString("'username'", $contents, 'CreateUsersTable migration must define username column');
+        $this->assertStringContainsString("'idx_users_username'", $contents, 'CreateUsersTable migration must index username column');
     }
 }

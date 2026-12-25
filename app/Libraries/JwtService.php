@@ -17,6 +17,7 @@ use UnexpectedValueException;
 class JwtService
 {
     private string $secret;
+    private string $refreshSecret;
     private string $algorithm = 'HS256';
     private int $expiresIn;    // seconds
     private int $refreshIn;    // seconds for refresh tokens
@@ -29,9 +30,10 @@ class JwtService
             throw new \RuntimeException('JWT_SECRET is not configured in your .env file.');
         }
 
-        $this->secret    = $secret;
-        $this->expiresIn = (int) env('JWT_EXPIRES_IN', 3600);     // default 1 hour
-        $this->refreshIn = (int) env('JWT_REFRESH_IN', 604800);   // default 7 days
+        $this->secret        = $secret;
+        $this->refreshSecret = hash_hmac('sha256', 'gso-refresh-token-key', $this->secret);
+        $this->expiresIn     = (int) env('JWT_EXPIRES_IN', 3600);     // default 1 hour
+        $this->refreshIn     = (int) env('JWT_REFRESH_IN', 604800);   // default 7 days
         
         // Add a 60-second leeway to tolerate clock skew between the time the token
         // is issued and when it is immediately validated on subsequent requests.
@@ -77,25 +79,47 @@ class JwtService
 
         $claims = [
             'iss'  => base_url(),
+            'aud'  => env('APP_FRONTEND_URL', '*'),
             'iat'  => $now,
+            'nbf'  => $now,
             'exp'  => $now + $this->refreshIn,
             'type' => 'refresh',
             'data' => $payload,
         ];
 
-        return JWT::encode($claims, $this->secret, $this->algorithm);
+        return JWT::encode($claims, $this->refreshSecret, $this->algorithm);
     }
 
     /**
      * Validate and decode a JWT token.
      *
+     * @param string $expectedType 'access' or 'refresh'
      * @return array{valid: bool, data: array|null, error: string|null}
      */
-    public function validateToken(string $token): array
+    public function validateToken(string $token, string $expectedType = 'access'): array
     {
         try {
-            $decoded = JWT::decode($token, new Key($this->secret, $this->algorithm));
+            $key     = $expectedType === 'refresh' ? $this->refreshSecret : $this->secret;
+            $decoded = JWT::decode($token, new Key($key, $this->algorithm));
             $payload = (array) $decoded;
+
+            if (($payload['type'] ?? null) !== $expectedType) {
+                return ['valid' => false, 'data' => null, 'error' => 'Invalid token type.'];
+            }
+
+            $expectedIss = rtrim((string) base_url(), '/');
+            $tokenIss    = rtrim((string) ($payload['iss'] ?? ''), '/');
+            if ($expectedIss !== '' && $tokenIss !== $expectedIss) {
+                return ['valid' => false, 'data' => null, 'error' => 'Token issuer mismatch.'];
+            }
+
+            $configuredAud = rtrim((string) env('APP_FRONTEND_URL', ''), '/');
+            if ($configuredAud !== '') {
+                $tokenAud = rtrim((string) ($payload['aud'] ?? ''), '/');
+                if ($tokenAud !== $configuredAud) {
+                    return ['valid' => false, 'data' => null, 'error' => 'Token audience mismatch.'];
+                }
+            }
 
             // Convert nested stdClass to array
             if (isset($payload['data'])) {

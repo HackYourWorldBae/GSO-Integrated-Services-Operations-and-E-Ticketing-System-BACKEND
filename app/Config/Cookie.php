@@ -56,6 +56,13 @@ class Cookie extends BaseConfig
      */
     public bool $secure = false;
 
+    public function __construct()
+    {
+        parent::__construct();
+        $baseUrl = strtolower((string) env('app.baseURL', ''));
+        $this->secure = (defined('ENVIRONMENT') && ENVIRONMENT === 'production') || str_starts_with($baseUrl, 'https://');
+    }
+
     /**
      * --------------------------------------------------------------------------
      * Cookie HTTPOnly

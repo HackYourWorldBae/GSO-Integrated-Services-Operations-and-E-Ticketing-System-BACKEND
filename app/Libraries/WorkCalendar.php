@@ -43,6 +43,29 @@ class WorkCalendar
         '12-31' => "New Year's Eve",
     ];
 
+    private const WORKING_HOURS_CACHE_KEY = 'work_calendar_config';
+    private const WORKING_HOURS_CACHE_TTL = 300;
+    private const WORKING_HOURS_KEYS = [
+        'work_start_time',
+        'work_end_time',
+        'lunch_start_time',
+        'lunch_end_time',
+        'standard_daily_hours',
+        'daily_continuation_enabled',
+        'continuation_start_time',
+        'continuation_cutoff_time',
+        'lunch_break_enabled',
+        'morning_break_enabled',
+        'morning_break_start',
+        'morning_break_end',
+        'afternoon_break_enabled',
+        'afternoon_break_start',
+        'afternoon_break_end',
+        'exclude_weekends',
+        'exclude_saturday',
+        'exclude_sunday',
+    ];
+
     /**
      * Runtime caches to prevent redundant database queries during iteration loops.
      */
@@ -56,6 +79,11 @@ class WorkCalendar
     {
         self::$customHolidaysCache = null;
         self::$workingHoursConfigCache = null;
+        try {
+            cache()->delete(self::WORKING_HOURS_CACHE_KEY);
+        } catch (\Throwable $e) {
+            // Non-fatal in CLI/tests without cache adapter
+        }
     }
 
     /**
@@ -65,6 +93,16 @@ class WorkCalendar
     {
         if (self::$workingHoursConfigCache !== null) {
             return self::$workingHoursConfigCache;
+        }
+
+        try {
+            $cached = cache()->get(self::WORKING_HOURS_CACHE_KEY);
+            if (is_array($cached) && isset($cached['start_hour'])) {
+                self::$workingHoursConfigCache = $cached;
+                return $cached;
+            }
+        } catch (\Throwable $e) {
+            // Proceed to DB lookup
         }
 
         $config = [
@@ -92,11 +130,24 @@ class WorkCalendar
 
         try {
             $settingModel = new \App\Models\SystemSettingModel();
-            $startTime  = $settingModel->getSetting('work_start_time', '08:00');
-            $endTime    = $settingModel->getSetting('work_end_time', '17:00');
-            $lunchStart = $settingModel->getSetting('lunch_start_time', '12:00');
-            $lunchEnd   = $settingModel->getSetting('lunch_end_time', '13:00');
-            $dailyHours = (float) $settingModel->getSetting('standard_daily_hours', '8.0');
+            $rows = $settingModel->select('key, value')
+                ->whereIn('key', self::WORKING_HOURS_KEYS)
+                ->findAll();
+
+            $map = [];
+            foreach ($rows as $row) {
+                if (isset($row['key']) && isset($row['value']) && $row['value'] !== '') {
+                    $map[$row['key']] = (string) $row['value'];
+                }
+            }
+
+            $get = static fn(string $key, ?string $default = null): ?string => $map[$key] ?? $default;
+
+            $startTime  = $get('work_start_time', '08:00');
+            $endTime    = $get('work_end_time', '17:00');
+            $lunchStart = $get('lunch_start_time', '12:00');
+            $lunchEnd   = $get('lunch_end_time', '13:00');
+            $dailyHours = (float) $get('standard_daily_hours', '8.0');
 
             if (preg_match('/^(\d{1,2}):(\d{2})$/', trim($startTime), $sm)) {
                 $config['start_hour'] = (int) $sm[1];
@@ -117,44 +168,50 @@ class WorkCalendar
             }
 
             // Automatic daily continuation of jobs settings
-            $continuationEnabled = $settingModel->getSetting('daily_continuation_enabled');
+            $continuationEnabled = $get('daily_continuation_enabled');
             if ($continuationEnabled !== null) {
                 $config['daily_continuation_enabled'] = (bool) (int) $continuationEnabled;
             }
-            $config['continuation_start_time']  = $settingModel->getSetting('continuation_start_time', $startTime ?: '08:00');
-            $config['continuation_cutoff_time'] = $settingModel->getSetting('continuation_cutoff_time', $endTime ?: '17:00');
+            $config['continuation_start_time']  = $get('continuation_start_time', $startTime ?: '08:00');
+            $config['continuation_cutoff_time'] = $get('continuation_cutoff_time', $endTime ?: '17:00');
 
             // Time breaks settings
-            $lunchEnabled = $settingModel->getSetting('lunch_break_enabled');
+            $lunchEnabled = $get('lunch_break_enabled');
             if ($lunchEnabled !== null) {
                 $config['lunch_break_enabled'] = (bool) (int) $lunchEnabled;
             }
-            $mornEnabled = $settingModel->getSetting('morning_break_enabled');
+            $mornEnabled = $get('morning_break_enabled');
             if ($mornEnabled !== null) {
                 $config['morning_break_enabled'] = (bool) (int) $mornEnabled;
             }
-            $config['morning_break_start'] = $settingModel->getSetting('morning_break_start', '10:00');
-            $config['morning_break_end']   = $settingModel->getSetting('morning_break_end', '10:15');
+            $config['morning_break_start'] = $get('morning_break_start', '10:00');
+            $config['morning_break_end']   = $get('morning_break_end', '10:15');
 
-            $aftEnabled = $settingModel->getSetting('afternoon_break_enabled');
+            $aftEnabled = $get('afternoon_break_enabled');
             if ($aftEnabled !== null) {
                 $config['afternoon_break_enabled'] = (bool) (int) $aftEnabled;
             }
-            $config['afternoon_break_start'] = $settingModel->getSetting('afternoon_break_start', '15:00');
-            $config['afternoon_break_end']   = $settingModel->getSetting('afternoon_break_end', '15:15');
+            $config['afternoon_break_start'] = $get('afternoon_break_start', '15:00');
+            $config['afternoon_break_end']   = $get('afternoon_break_end', '15:15');
 
             // Weekend exclusion settings
-            $exWeekends = $settingModel->getSetting('exclude_weekends');
+            $exWeekends = $get('exclude_weekends');
             if ($exWeekends !== null) {
                 $config['exclude_weekends'] = (bool) (int) $exWeekends;
             }
-            $exSat = $settingModel->getSetting('exclude_saturday');
+            $exSat = $get('exclude_saturday');
             if ($exSat !== null) {
                 $config['exclude_saturday'] = (bool) (int) $exSat;
             }
-            $exSun = $settingModel->getSetting('exclude_sunday');
+            $exSun = $get('exclude_sunday');
             if ($exSun !== null) {
                 $config['exclude_sunday'] = (bool) (int) $exSun;
+            }
+
+            try {
+                cache()->save(self::WORKING_HOURS_CACHE_KEY, $config, self::WORKING_HOURS_CACHE_TTL);
+            } catch (\Throwable $e) {
+                // Non-fatal
             }
         } catch (\Throwable $e) {
             // Defensive fallback to standard constants

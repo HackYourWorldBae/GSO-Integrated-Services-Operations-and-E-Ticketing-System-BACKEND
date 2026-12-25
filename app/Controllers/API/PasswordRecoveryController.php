@@ -59,12 +59,8 @@ class PasswordRecoveryController extends BaseController
             return $this->successResponse('If an account associated with this email exists, a password reset link has been dispatched to your inbox.');
         }
 
-        if ($user['status'] === 'Suspended') {
-            return $this->errorResponse(
-                'Your account has been suspended. Password recovery is disabled. Please contact the GSO office.',
-                ['is_suspended' => true],
-                ResponseInterface::HTTP_FORBIDDEN
-            );
+        if (in_array($user['status'] ?? '', ['Suspended', 'Archived', 'Rejected', 'Deactivated'], true)) {
+            return $this->successResponse('If an account associated with this email exists, a password reset link has been dispatched to your inbox.');
         }
 
         // Generate cryptographically secure token (60 min expiration)
@@ -109,11 +105,11 @@ class PasswordRecoveryController extends BaseController
             return $this->errorResponse('Reset token is required.', [], ResponseInterface::HTTP_BAD_REQUEST);
         }
 
-        // If email is not passed in payload, resolve directly from token record in database
+        // If email is not passed in payload, resolve directly from hashed token record in database
         if (empty($email)) {
-            $record = $this->passwordResetModel->where('token', $token)->first();
-            if ($record) {
-                $email = strtolower(trim($record['email']));
+            $resolvedEmail = $this->passwordResetModel->findEmailByToken($token);
+            if ($resolvedEmail !== null) {
+                $email = $resolvedEmail;
             } else {
                 return $this->errorResponse(
                     'This password reset token is invalid, expired, or has already been used.',
@@ -169,10 +165,8 @@ class PasswordRecoveryController extends BaseController
             $errors['token'] = 'Reset token is required.';
         }
 
-        if (empty($password)) {
-            $errors['password'] = 'New password is required.';
-        } elseif (strlen($password) < 8) {
-            $errors['password'] = 'Password must be at least 8 characters long.';
+        if ($pwdError = validate_strong_password($password)) {
+            $errors['password'] = $pwdError;
         }
 
         if ($password !== $passwordConfirm) {

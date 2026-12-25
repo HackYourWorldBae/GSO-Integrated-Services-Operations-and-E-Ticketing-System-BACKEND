@@ -57,23 +57,40 @@ class UserProfileController extends BaseController
                 }
             }
             if (isset($body['contact_number'])) {
-                $updateData['contact_number'] = sanitize_string($body['contact_number']);
+                $cleanContact = preg_replace('/[^\d+]/', '', (string) $body['contact_number']);
+                if (str_starts_with($cleanContact, '+63')) {
+                    $cleanContact = '0' . substr($cleanContact, 3);
+                } elseif (str_starts_with($cleanContact, '63') && strlen($cleanContact) === 12) {
+                    $cleanContact = '0' . substr($cleanContact, 2);
+                }
+
+                if ($cleanContact === '' || !preg_match('/^09\d{9}$/', $cleanContact)) {
+                    return $this->errorResponse(
+                        'Contact number must be an 11-digit Philippine mobile number starting with 09 (e.g. 09171234567).',
+                        ['contact_number' => 'Contact number must be an 11-digit Philippine mobile number starting with 09.'],
+                        ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                    );
+                }
+
+                $existingContact = $this->userModel
+                    ->where('contact_number', $cleanContact)
+                    ->where('id !=', $userId)
+                    ->first();
+                if ($existingContact) {
+                    return $this->errorResponse(
+                        'This contact number is already registered to another account.',
+                        ['contact_number' => 'This contact number is already in use.'],
+                        ResponseInterface::HTTP_CONFLICT
+                    );
+                }
+
+                $updateData['contact_number'] = $cleanContact;
             }
             if (array_key_exists('email_notifications_enabled', $body)) {
                 $raw = $body['email_notifications_enabled'];
                 $updateData['email_notifications_enabled'] = ($raw === true || $raw === 1 || $raw === '1' || $raw === 'true') ? 1 : 0;
             }
-            if (array_key_exists('is_mfa_enabled', $body)) {
-                $rawMfa  = $body['is_mfa_enabled'];
-                $enabled = ($rawMfa === true || $rawMfa === 1 || $rawMfa === '1' || $rawMfa === 'true') ? 1 : 0;
-                $currentMfa = (int) ($currentUser['is_mfa_enabled'] ?? 0);
-                if ($enabled === 0) {
-                    $updateData['is_mfa_enabled'] = 0;
-                } elseif ($currentMfa === 1) {
-                    $updateData['is_mfa_enabled'] = 1;
-                }
-                // Enabling requires OTP verification via /api/v1/auth/2fa/verify-otp; skip here so general profile saves never fail
-            }
+            // Note: Enabling or disabling 2FA must go through dedicated /auth/2fa/* endpoints with verification/re-auth.
 
             // Handle identifier: Username for personnel/field workers; institutional email for requestors & staff
             if ($isPersonnel) {
@@ -130,6 +147,27 @@ class UserProfileController extends BaseController
                     if ($existing && (string) ($existing['id'] ?? '') !== (string) $userId) {
                         return $this->errorResponse('This email is already in use by another account.', ['email' => 'Email is already in use.'], ResponseInterface::HTTP_CONFLICT);
                     }
+
+                    // Require current password re-authentication when changing email address
+                    $currentEmail = strtolower(trim((string) ($currentUser['email'] ?? '')));
+                    if ($email !== $currentEmail) {
+                        $currentPassword = (string) ($body['current_password'] ?? '');
+                        if ($currentPassword === '') {
+                            return $this->errorResponse(
+                                'Current password is required to change your email address.',
+                                ['current_password' => 'Current password is required.'],
+                                ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                            );
+                        }
+                        if (empty($currentUser['password_hash']) || !password_verify($currentPassword, $currentUser['password_hash'])) {
+                            return $this->errorResponse(
+                                'Current password is incorrect.',
+                                ['current_password' => 'Current password is incorrect.'],
+                                ResponseInterface::HTTP_FORBIDDEN
+                            );
+                        }
+                    }
+
                     $updateData['email'] = $email;
                 }
             }
@@ -189,7 +227,7 @@ class UserProfileController extends BaseController
             return $this->successResponse('Profile updated successfully.', ['user' => $safeUser]);
         } catch (\Throwable $e) {
             log_message('error', '[UserProfileController::updateProfile] Exception: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
-            return $this->errorResponse('Failed to update profile: ' . $e->getMessage(), [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            return $this->errorResponse('Failed to update profile.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
     }
 
@@ -218,8 +256,8 @@ class UserProfileController extends BaseController
             return $this->errorResponse('New passwords do not match.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
-        if (strlen($newPassword) < 8) {
-            return $this->errorResponse('New password must be at least 8 characters long.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        if ($pwdError = validate_strong_password((string) $newPassword)) {
+            return $this->errorResponse($pwdError, ['new_password' => $pwdError], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
         $user = $this->userModel->find($userId);
@@ -239,15 +277,54 @@ class UserProfileController extends BaseController
             'password_hash' => password_hash($newPassword, PASSWORD_BCRYPT),
         ]);
 
+        // Rotate active session so all prior tokens/devices are invalidated immediately
+        $sessionId        = bin2hex(random_bytes(16));
+        $ipAddress        = $this->request->getIPAddress();
+        $userAgent        = substr($this->request->getUserAgent()->getAgentString() ?? '', 0, 255);
+        $userSessionModel = new \App\Models\UserSessionModel();
+        $userSessionModel->registerSession($userId, $sessionId, $ipAddress, $userAgent);
+
+        $existingPayload = $this->currentUser();
+        $tokenPayload    = [
+            'id'      => $userId,
+            'role'    => $existingPayload['role'] ?? $user['role'],
+            'unit_id' => $existingPayload['unit_id'] ?? $user['unit_id'],
+            'sid'     => $sessionId,
+        ];
+        if (!empty($existingPayload['is_acting_head'])) {
+            $tokenPayload['is_acting_head']   = true;
+            $tokenPayload['original_role']    = $existingPayload['original_role'] ?? 'director';
+            $tokenPayload['acting_unit_code'] = $existingPayload['acting_unit_code'] ?? null;
+            $tokenPayload['acting_unit_name'] = $existingPayload['acting_unit_name'] ?? null;
+        }
+
+        $jwt            = new \App\Libraries\JwtService();
+        $newAccessToken = $jwt->generateAccessToken($tokenPayload);
+        $expiresIn      = $jwt->getExpiresIn();
+
+        $this->response->setCookie([
+            'name'     => 'gso_jwt_token',
+            'value'    => $newAccessToken,
+            'expire'   => $expiresIn,
+            'domain'   => '',
+            'path'     => '/',
+            'secure'   => $this->isSecureRequest(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+
         $this->activityLogModel->logEvent([
             'event_type'     => 'ACCOUNT_PASSWORD_CHANGED',
             'severity'       => 'notice',
             'actor_id'       => $userId,
             'target_user_id' => $userId,
-            'details'        => "User changed own account password.",
+            'details'        => "User changed own account password. Previous sessions invalidated.",
         ]);
 
-        return $this->successResponse('Password changed successfully.');
+        return $this->successResponse('Password changed successfully.', [
+            'access_token' => $newAccessToken,
+            'expires_in'   => $expiresIn,
+        ]);
     }
 
     /**
@@ -285,16 +362,30 @@ class UserProfileController extends BaseController
             @mkdir($uploadDir, 0775, true);
         }
 
+        $existingUser = $this->userModel->find($userId);
+        $oldAvatarRel = $existingUser['avatar_path'] ?? null;
+
         $fileName = 'avatar_' . $userId . '_' . time() . '.' . $ext;
         if (!$file->move($uploadDir, $fileName)) {
             return $this->errorResponse('Failed to save avatar image.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 
         $avatarRelativePath = 'avatars/' . $fileName;
-        $this->userModel->update($userId, [
+        $updated = $this->userModel->update($userId, [
             'avatar_path' => $avatarRelativePath,
             'updated_at'  => date('Y-m-d H:i:s'),
         ]);
+
+        // B7: Remove superseded avatar file from disk after DB update succeeds
+        if ($updated && !empty($oldAvatarRel) && $oldAvatarRel !== $avatarRelativePath) {
+            $oldFullPath = WRITEPATH . 'uploads/' . ltrim((string) $oldAvatarRel, '/\\');
+            $newFullPath = $uploadDir . $fileName;
+            $realOld = is_file($oldFullPath) ? realpath($oldFullPath) : false;
+            $realNew = is_file($newFullPath) ? realpath($newFullPath) : false;
+            if ($realOld && $realOld !== $realNew && str_starts_with($realOld, realpath($uploadDir) ?: $uploadDir)) {
+                @unlink($realOld);
+            }
+        }
 
         $safeUser = $this->userModel->getSafeUser($userId);
 
@@ -302,7 +393,7 @@ class UserProfileController extends BaseController
     }
 
     /**
-     * Publicly or authenticated stream avatar image.
+     * Authenticated stream for user avatar image.
      */
     public function getAvatar(string $userId)
     {
@@ -317,12 +408,18 @@ class UserProfileController extends BaseController
         }
 
         $finfo = finfo_open(FILEINFO_MIME_TYPE);
-        $mime = finfo_file($finfo, $fullPath);
+        $mime  = finfo_file($finfo, $fullPath) ?: '';
         finfo_close($finfo);
 
+        if (!in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+            return $this->response->setStatusCode(415)->setBody('Invalid avatar image type.');
+        }
+
         return $this->response
-            ->setHeader('Content-Type', $mime ?: 'image/jpeg')
-            ->setHeader('Cache-Control', 'public, max-age=86400')
+            ->setHeader('Content-Type', $mime)
+            ->setHeader('Cache-Control', 'private, max-age=300')
+            ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+            ->setHeader('X-Content-Type-Options', 'nosniff')
             ->setBody(file_get_contents($fullPath));
     }
 
@@ -346,8 +443,10 @@ class UserProfileController extends BaseController
             @mkdir($uploadDir, 0775, true);
         }
 
-        $fileName = 'signature_' . $userId . '_' . time() . '.png';
+        $fileName   = 'signature_' . $userId . '_' . time() . '.png';
         $fullTarget = $uploadDir . $fileName;
+        $rawBytes   = null;
+        $origName   = 'signature.png';
 
         $file = $this->request->getFile('signature');
         if ($file && $file->isValid() && !$file->hasMoved()) {
@@ -358,31 +457,78 @@ class UserProfileController extends BaseController
             if ($ext !== 'png') {
                 return $this->errorResponse('Only transparent PNG (.png) images are allowed for signatures.');
             }
-
-            if (!$file->move($uploadDir, $fileName)) {
-                return $this->errorResponse('Failed to save signature file.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
-            }
+            $origName = $file->getClientName() ?: 'signature.png';
+            $rawBytes = file_get_contents($file->getTempName());
         } else {
-            $json = $this->request->getJSON(true) ?: [];
+            $json       = $this->request->getJSON(true) ?: [];
             $base64Data = $json['signature_base64'] ?? $this->request->getPost('signature_base64') ?? '';
 
             if (empty($base64Data)) {
                 return $this->errorResponse('Please provide a signature file or base64 image data.');
             }
 
-            if (preg_match('/^data:image\/(\w+);base64,/', $base64Data, $type)) {
+            if (preg_match('/^data:image\/png;base64,/', $base64Data)) {
                 $base64Data = substr($base64Data, strpos($base64Data, ',') + 1);
-            }
-            $decodedData = base64_decode($base64Data);
-            if ($decodedData === false) {
-                return $this->errorResponse('Invalid base64 signature image payload.');
-            }
-            if (strlen($decodedData) > 3 * 1024 * 1024) {
-                return $this->errorResponse('Signature payload must not exceed 3MB.');
+            } elseif (str_starts_with($base64Data, 'data:')) {
+                return $this->errorResponse('Only PNG data URIs are allowed for signatures.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
             }
 
-            if (file_put_contents($fullTarget, $decodedData) === false) {
-                return $this->errorResponse('Failed to write signature image to disk.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            $rawBytes = base64_decode($base64Data, true);
+            if ($rawBytes === false) {
+                return $this->errorResponse('Invalid base64 signature image payload.');
+            }
+            if (strlen($rawBytes) > 3 * 1024 * 1024) {
+                return $this->errorResponse('Signature payload must not exceed 3MB.');
+            }
+        }
+
+        if ($rawBytes === false || $rawBytes === '') {
+            return $this->errorResponse('Signature image data is empty.');
+        }
+
+        // Strict PNG magic-byte verification
+        $imgInfo = @getimagesizefromstring($rawBytes);
+        if (!$imgInfo || ($imgInfo[2] ?? 0) !== IMAGETYPE_PNG) {
+            return $this->errorResponse('Uploaded signature must be a valid PNG image.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        // Inspect bytes via FileSecurityService using a temporary file
+        $tempFile = $uploadDir . 'tmp_sig_' . bin2hex(random_bytes(8)) . '.png';
+        if (file_put_contents($tempFile, $rawBytes) === false) {
+            return $this->errorResponse('Failed to stage signature file.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+        }
+
+        $securityService = new FileSecurityService();
+        try {
+            $inspection = $securityService->inspectFile($tempFile, $origName, 'image/png');
+            if (!$inspection['safe']) {
+                return $this->errorResponse('Security violation: ' . $inspection['reason'], [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+            }
+
+            // Re-encode via GD to strip any embedded metadata or trailing payloads
+            if (extension_loaded('gd')) {
+                $img = @imagecreatefromstring($rawBytes);
+                if (!$img) {
+                    return $this->errorResponse('Signature image could not be processed as a valid PNG.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+                }
+                imagealphablending($img, false);
+                imagesavealpha($img, true);
+                if (!imagepng($img, $fullTarget, 6)) {
+                    imagedestroy($img);
+                    return $this->errorResponse('Failed to save sanitized signature image.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+                }
+                imagedestroy($img);
+            } else {
+                if (file_put_contents($fullTarget, $rawBytes) === false) {
+                    return $this->errorResponse('Failed to write signature image to disk.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+                }
+            }
+
+            // Encrypt signature at rest with AES-256-GCM
+            $securityService->encryptSelfContained($fullTarget, $fullTarget);
+        } finally {
+            if (is_file($tempFile)) {
+                @unlink($tempFile);
             }
         }
 
@@ -436,7 +582,7 @@ class UserProfileController extends BaseController
     }
 
     /**
-     * Stream official signature image.
+     * Stream official signature image (authenticated, decrypted, hardened headers).
      */
     public function getSignature(string $userId)
     {
@@ -445,19 +591,33 @@ class UserProfileController extends BaseController
             return $this->response->setStatusCode(404)->setBody('Signature not found.');
         }
 
+        $currentUserId = $this->currentUserId();
+        $currentRole   = $this->currentUserRole();
+        $isOwner       = (string) $currentUserId === (string) $userId;
+        $isPrivileged  = in_array($currentRole, ['admin', 'director', 'superadmin'], true);
+        $isSignatory   = in_array($user['role'] ?? '', ['director', 'admin'], true) && strcasecmp((string) ($user['status'] ?? ''), 'Active') === 0;
+
+        if (!$isOwner && !$isPrivileged && !$isSignatory) {
+            return $this->response->setStatusCode(403)->setBody('Forbidden.');
+        }
+
         $fullPath = WRITEPATH . 'uploads/' . $user['signature_path'];
         if (!is_file($fullPath)) {
             return $this->response->setStatusCode(404)->setBody('Signature file not found on disk.');
         }
 
-        $finfo = finfo_open(FILEINFO_MIME_TYPE);
-        $mime = finfo_file($finfo, $fullPath);
-        finfo_close($finfo);
+        $securityService = new FileSecurityService();
+        $bytes           = $securityService->decryptSelfContained($fullPath);
+        if ($bytes === null) {
+            return $this->response->setStatusCode(500)->setBody('Unable to decrypt signature file.');
+        }
 
         return $this->response
-            ->setHeader('Content-Type', $mime ?: 'image/png')
-            ->setHeader('Cache-Control', 'no-cache, private, must-revalidate')
-            ->setBody(file_get_contents($fullPath));
+            ->setHeader('Content-Type', 'image/png')
+            ->setHeader('Cache-Control', 'private, no-store')
+            ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+            ->setHeader('X-Content-Type-Options', 'nosniff')
+            ->setBody($bytes);
     }
 
     /**
@@ -515,15 +675,22 @@ class UserProfileController extends BaseController
 
     /**
      * Stream uploaded Employee / Student ID card image or Selfie with ID for verification.
+     * Restricted strictly to the account owner or Superadmin.
      */
-    public function getIdCard(string $userId)
+    public function getIdCard(string $userId, ?string $forcedType = null)
     {
+        $currentUserId = $this->currentUserId();
+        $currentRole   = $this->currentUserRole();
+        if ((string) $currentUserId !== (string) $userId && $currentRole !== 'superadmin') {
+            return $this->response->setStatusCode(403)->setBody('Forbidden.');
+        }
+
         $user = $this->userModel->find($userId);
         if (!$user) {
             return $this->response->setStatusCode(404)->setBody('User not found.');
         }
 
-        $type = strtolower((string) ($this->request->getGet('type') ?? 'front'));
+        $type = strtolower((string) ($forcedType ?? $this->request->getGet('type') ?? 'front'));
         $targetField = ($type === 'selfie') ? 'id_selfie_image' : 'id_card_image';
 
         if (empty($user[$targetField])) {
@@ -545,17 +712,32 @@ class UserProfileController extends BaseController
             }
         }
 
+        $securityService = new FileSecurityService();
+        $bytes           = $securityService->decryptSelfContained($fullPath);
+        if ($bytes === null) {
+            return $this->response->setStatusCode(500)->setBody('Unable to decrypt identity document.');
+        }
+
         $finfo = finfo_open(FILEINFO_MIME_TYPE);
-        $mime = finfo_file($finfo, $fullPath);
+        $mime  = finfo_buffer($finfo, $bytes) ?: '';
         finfo_close($finfo);
 
+        if (!in_array($mime, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+            return $this->response
+                ->setHeader('Content-Type', 'application/octet-stream')
+                ->setHeader('Content-Disposition', 'attachment; filename="id-document"')
+                ->setHeader('Cache-Control', 'private, no-store')
+                ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+                ->setHeader('X-Content-Type-Options', 'nosniff')
+                ->setBody($bytes);
+        }
+
         return $this->response
-            ->setHeader('Content-Type', $mime ?: 'image/jpeg')
-            ->setHeader('Access-Control-Allow-Origin', '*')
-            ->setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS')
-            ->setHeader('Access-Control-Allow-Headers', '*')
-            ->setHeader('Cache-Control', 'public, max-age=86400')
-            ->setBody(file_get_contents($fullPath));
+            ->setHeader('Content-Type', $mime)
+            ->setHeader('Cache-Control', 'private, no-store')
+            ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+            ->setHeader('X-Content-Type-Options', 'nosniff')
+            ->setBody($bytes);
     }
 
     /**
@@ -563,7 +745,6 @@ class UserProfileController extends BaseController
      */
     public function getIdSelfie(string $userId)
     {
-        $_GET['type'] = 'selfie';
-        return $this->getIdCard($userId);
+        return $this->getIdCard($userId, 'selfie');
     }
 }

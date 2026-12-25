@@ -110,7 +110,7 @@ class BorrowingRequestModel extends Model
      * Returns requests already flagged overdue, plus any picked-up requests
      * past their return date (safety net in case the auto-sync has not run yet).
      */
-    public function getOverdue(int $unitId = 0): array
+    public function getOverdue(int $unitId = 0, ?int $limit = null, ?int $offset = null): array
     {
         $today = date('Y-m-d');
 
@@ -128,7 +128,12 @@ class BorrowingRequestModel extends Model
             $builder->where('tickets.unit_id', $unitId);
         }
 
-        return $builder->orderBy('borrowing_requests.expected_return_date', 'ASC')->findAll();
+        $builder->orderBy('borrowing_requests.expected_return_date', 'ASC');
+        if ($limit !== null) {
+            $builder->limit($limit, $offset ?? 0);
+        }
+
+        return $builder->findAll();
     }
 
     /**
@@ -137,17 +142,43 @@ class BorrowingRequestModel extends Model
     public function markOverdue(): int
     {
         $today = date('Y-m-d');
-        $now = date('Y-m-d H:i:s');
+        $now   = date('Y-m-d H:i:s');
 
-        $this->builder()
+        $this->db->transStart();
+
+        $overdueRows = $this->db->table($this->table)
+            ->select('ticket_id')
             ->where('status', 'picked_up')
             ->where('expected_return_date <', $today)
+            ->get()
+            ->getResultArray();
+
+        $ticketIds = array_values(array_filter(array_column($overdueRows, 'ticket_id')));
+
+        if (empty($ticketIds)) {
+            $this->db->transComplete();
+            return 0;
+        }
+
+        $this->builder()
+            ->whereIn('ticket_id', $ticketIds)
+            ->where('status', 'picked_up')
             ->update([
                 'status'     => 'overdue',
                 'updated_at' => $now,
             ]);
+        $affected = (int) $this->db->affectedRows();
 
-        return (int) $this->db->affectedRows();
+        $this->db->table('tickets')
+            ->whereIn('id', $ticketIds)
+            ->update([
+                'status_label' => 'Overdue for Return',
+                'updated_at'   => $now,
+            ]);
+
+        $this->db->transComplete();
+
+        return $this->db->transStatus() !== false ? $affected : 0;
     }
 
     /**

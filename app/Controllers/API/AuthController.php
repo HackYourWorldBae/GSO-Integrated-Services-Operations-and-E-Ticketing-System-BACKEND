@@ -206,19 +206,9 @@ class AuthController extends BaseController
             $contactNumber = $cleanContact;
         }
 
-        // 6. Password Validation (min 8 chars, uppercase, lowercase, and numbers)
-        if (empty($password)) {
-            $errors['password'] = ['Password is required.'];
-        } elseif (strlen($password) < 8) {
-            $errors['password'] = ['Password must be at least 8 characters long.'];
-        } elseif (strlen($password) > 64) {
-            $errors['password'] = ['Password must not exceed 64 characters.'];
-        } elseif (!preg_match('/[A-Z]/', $password)) {
-            $errors['password'] = ['Password must contain at least one capital letter (A-Z).'];
-        } elseif (!preg_match('/[a-z]/', $password)) {
-            $errors['password'] = ['Password must contain at least one small letter (a-z).'];
-        } elseif (!preg_match('/[0-9]/', $password)) {
-            $errors['password'] = ['Password must contain at least one number.'];
+        // 6. Password Validation (unified strong policy)
+        if ($pwdError = validate_strong_password($password)) {
+            $errors['password'] = [$pwdError];
         }
 
         if (!empty($passwordConfirm) && $password !== $passwordConfirm) {
@@ -318,6 +308,10 @@ class AuthController extends BaseController
             if (!$fileSelfie->move($uploadDir, $fileNameSelfie)) {
                 return $this->errorResponse('Failed to save Selfie with ID picture file. Please check folder permissions.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
             }
+
+            // Encrypt uploaded ID card and selfie at rest with AES-256-GCM
+            $securityService->encryptSelfContained($uploadDir . $fileNameFront, $uploadDir . $fileNameFront);
+            $securityService->encryptSelfContained($uploadDir . $fileNameSelfie, $uploadDir . $fileNameSelfie);
 
             $idCardRelativePath = 'id_cards/' . $fileNameFront;
             $idSelfieRelativePath = 'id_cards/' . $fileNameSelfie;
@@ -430,8 +424,8 @@ class AuthController extends BaseController
         } catch (\Throwable $e) {
             log_message('error', '[AuthController::register] Exception: ' . $e->getMessage() . "\n" . $e->getTraceAsString());
             return $this->errorResponse(
-                'Registration could not be completed: ' . $e->getMessage(),
-                ['detail' => $e->getMessage()],
+                'Registration could not be completed due to an internal error. Please try again later.',
+                [],
                 ResponseInterface::HTTP_INTERNAL_SERVER_ERROR
             );
         }
@@ -469,23 +463,12 @@ class AuthController extends BaseController
         $identifier = trim((string) ($body['identifier'] ?? ''));
         $password   = (string) ($body['password'] ?? '');
 
-        // Administrative shortcut: appends '@email.com' if mock username is entered without domain.
-        $adminMockUsernames = [
-            'director',
-            'superadmin',
-            'fgmu-admin',
-            'leau-admin',
-            'ssu-admin',
-        ];
-        if (in_array(strtolower($identifier), $adminMockUsernames, true)) {
-            $identifier = strtolower($identifier) . '@email.com';
-        }
-
         // --- Fetch User by Email, Student ID, or Contact Number ---
         $user = $this->userModel->findUserByIdentifier($identifier);
 
-        // --- User Not Found ---
+        // --- User Not Found (dummy bcrypt verify mitigates timing oracle) ---
         if (!$user) {
+            password_verify($password, '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG');
             return $this->errorResponse(
                 'Invalid credentials. Please check your Email / ID Number and password.',
                 [],
@@ -520,19 +503,67 @@ class AuthController extends BaseController
                 $remainingMinutes = (int) ceil($remainingSeconds / 60);
 
                 return $this->errorResponse(
-                    "Account temporarily locked due to 5 consecutive failed login attempts. Please try again in {$remainingMinutes} minute(s).",
+                    "Account temporarily locked due to too many failed login attempts. Please try again in {$remainingMinutes} minute(s).",
                     [
-                        'is_locked'          => true,
-                        'lockout_until'      => $user['lockout_until'],
-                        'remaining_seconds'  => $remainingSeconds,
-                        'remaining_minutes'  => $remainingMinutes,
+                        'is_locked'         => true,
+                        'lockout_until'     => $user['lockout_until'],
+                        'remaining_seconds' => $remainingSeconds,
+                        'remaining_minutes' => $remainingMinutes,
                     ],
                     ResponseInterface::HTTP_TOO_MANY_REQUESTS
                 );
             }
         }
 
-        // --- Account Status Checks ---
+        // --- Password Verification & Lockout Tracking (BEFORE revealing account status) ---
+        if (empty($user['password_hash']) || !password_verify($password, $user['password_hash'])) {
+            // If previous lockout window expired, reset attempts baseline to 0 so this starts a fresh cycle
+            $hasExpiredLockout = (!empty($user['lockout_until']) && time() >= strtotime($user['lockout_until']));
+            $currentAttempts   = $hasExpiredLockout ? 0 : (int) ($user['failed_login_attempts'] ?? 0);
+
+            $lockoutResult = $this->userModel->recordFailedAttempt($user['id'], $currentAttempts, 5, 15);
+
+            if ($lockoutResult['is_locked']) {
+                $this->activityLogModel->logEvent([
+                    'event_type'     => 'AUTH_LOCKOUT',
+                    'severity'       => 'critical',
+                    'actor_id'       => null,
+                    'target_user_id' => $user['id'],
+                    'details'        => "Account temporarily locked for 15 minutes due to 5 consecutive failed login attempts.",
+                    'metadata'       => ['lockout_until' => $lockoutResult['lockout_until']],
+                ]);
+
+                return $this->errorResponse(
+                    'Account temporarily locked for 15 minutes due to too many failed login attempts.',
+                    [
+                        'is_locked'         => true,
+                        'lockout_until'     => $lockoutResult['lockout_until'],
+                        'remaining_seconds' => $lockoutResult['remaining_seconds'],
+                        'remaining_minutes' => 15,
+                    ],
+                    ResponseInterface::HTTP_TOO_MANY_REQUESTS
+                );
+            }
+
+            $remainingAttempts = $lockoutResult['remaining_attempts'];
+
+            $this->activityLogModel->logEvent([
+                'event_type'     => 'AUTH_LOGIN_FAILED',
+                'severity'       => 'warning',
+                'actor_id'       => null,
+                'target_user_id' => $user['id'],
+                'details'        => "Failed login attempt (Incorrect password). Remaining attempts before lockout: {$remainingAttempts}.",
+                'metadata'       => ['failed_attempts' => $lockoutResult['attempts'], 'remaining_attempts' => $remainingAttempts],
+            ]);
+
+            return $this->errorResponse(
+                'Invalid credentials. Please check your Email / ID Number and password.',
+                [],
+                ResponseInterface::HTTP_UNAUTHORIZED
+            );
+        }
+
+        // --- Account Status Checks (only revealed AFTER valid password) ---
         if ($user['status'] === 'Rejected') {
             return $this->errorResponse(
                 'Your account has been rejected. Please contact or visit the GSO office for assistance.',
@@ -564,60 +595,6 @@ class AuthController extends BaseController
             );
         }
 
-        // --- Password Verification & Lockout Tracking ---
-        if (!password_verify($password, $user['password_hash'])) {
-            // If previous lockout window expired, reset attempts baseline to 0 so this starts a fresh cycle
-            $hasExpiredLockout = (!empty($user['lockout_until']) && time() >= strtotime($user['lockout_until']));
-            $currentAttempts   = $hasExpiredLockout ? 0 : (int) ($user['failed_login_attempts'] ?? 0);
-
-            $lockoutResult = $this->userModel->recordFailedAttempt($user['id'], $currentAttempts, 5, 15);
-
-            if ($lockoutResult['is_locked']) {
-                $this->activityLogModel->logEvent([
-                    'event_type'     => 'AUTH_LOCKOUT',
-                    'severity'       => 'critical',
-                    'actor_id'       => null,
-                    'target_user_id' => $user['id'],
-                    'details'        => "Account temporarily locked for 15 minutes due to 5 consecutive failed login attempts.",
-                    'metadata'       => ['lockout_until' => $lockoutResult['lockout_until']],
-                ]);
-
-                return $this->errorResponse(
-                    'Account temporarily locked for 15 minutes due to 5 consecutive failed login attempts.',
-                    [
-                        'is_locked'          => true,
-                        'lockout_until'      => $lockoutResult['lockout_until'],
-                        'remaining_seconds'  => $lockoutResult['remaining_seconds'],
-                        'remaining_minutes'  => 15,
-                        'remaining_attempts' => 0,
-                    ],
-                    ResponseInterface::HTTP_TOO_MANY_REQUESTS
-                );
-            }
-
-            $remainingAttempts = $lockoutResult['remaining_attempts'];
-            $attemptPlural     = $remainingAttempts === 1 ? 'attempt' : 'attempts';
-
-            $this->activityLogModel->logEvent([
-                'event_type'     => 'AUTH_LOGIN_FAILED',
-                'severity'       => 'warning',
-                'actor_id'       => null,
-                'target_user_id' => $user['id'],
-                'details'        => "Failed login attempt (Incorrect password). Remaining attempts before lockout: {$remainingAttempts}.",
-                'metadata'       => ['failed_attempts' => $lockoutResult['attempts'], 'remaining_attempts' => $remainingAttempts],
-            ]);
-
-            return $this->errorResponse(
-                "Invalid credentials. You have {$remainingAttempts} {$attemptPlural} remaining before your account is locked for 15 minutes.",
-                [
-                    'is_locked'          => false,
-                    'failed_attempts'    => $lockoutResult['attempts'],
-                    'remaining_attempts' => $remainingAttempts,
-                ],
-                ResponseInterface::HTTP_UNAUTHORIZED
-            );
-        }
-
         // --- Password is Correct: Clear Lockout & Failed Attempts ---
         if (!empty($user['failed_login_attempts']) || !empty($user['lockout_until'])) {
             $this->userModel->resetLockout($user['id']);
@@ -628,7 +605,10 @@ class AuthController extends BaseController
         if ($isMfaEnabled && !empty($user['email']) && filter_var($user['email'], FILTER_VALIDATE_EMAIL)) {
             $ipAddress = $this->request->getIPAddress();
             $userAgent = substr($this->request->getUserAgent()->getAgentString() ?? '', 0, 255);
-            $challenge = $this->mfaChallengeModel->createChallenge($user['id'], $ipAddress, $userAgent, 600);
+            $challenge = $this->mfaChallengeModel->createChallenge($user['id'], $ipAddress, $userAgent, 600, 'login');
+            if (empty($challenge['success'])) {
+                return $this->errorResponse('Unable to initiate two-factor verification. Please try again.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            }
 
             $fullName = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: 'User';
             $sendResult = $this->emailService->sendMfaOtpEmail($user['email'], $fullName, $challenge['otp_code'], 10, false);
@@ -700,7 +680,7 @@ class AuthController extends BaseController
 
         // --- Issue HttpOnly Secure Cookie ---
         $expiresIn = $this->jwt->getExpiresIn();
-        $isSecure  = $this->request->isSecure();
+        $isSecure  = $this->isSecureRequest();
         $this->response->setCookie([
             'name'     => 'gso_jwt_token',
             'value'    => $accessToken,
@@ -765,7 +745,7 @@ class AuthController extends BaseController
             ], ResponseInterface::HTTP_BAD_REQUEST);
         }
 
-        $result = $this->mfaChallengeModel->verifyChallenge($tempToken, $otpCode);
+        $result = $this->mfaChallengeModel->verifyChallenge($tempToken, $otpCode, 'login');
         if (!$result['valid']) {
             $this->activityLogModel->logEvent([
                 'event_type'     => 'AUTH_MFA_FAILED',
@@ -785,8 +765,33 @@ class AuthController extends BaseController
 
         $userId = $result['user_id'];
         $user   = $this->userModel->find($userId);
-        if (!$user || (int) ($user['is_active'] ?? 1) === 0) {
-            return $this->errorResponse('Account is deactivated or does not exist.', [], ResponseInterface::HTTP_FORBIDDEN);
+        if (!$user) {
+            return $this->errorResponse('Account does not exist.', [], ResponseInterface::HTTP_FORBIDDEN);
+        }
+
+        // Enforce account status & maintenance mode in verifyMfa()
+        if (in_array($user['status'] ?? '', ['Suspended', 'Deactivated'], true)) {
+            return $this->errorResponse('Your account has been suspended. Please contact the GSO office.', ['is_suspended' => true], ResponseInterface::HTTP_FORBIDDEN);
+        }
+        if (($user['status'] ?? '') === 'Archived') {
+            return $this->errorResponse('Your account has been archived due to 6+ months of inactivity. Please contact the GSO Administrator to reactivate your account.', ['is_archived' => true], ResponseInterface::HTTP_FORBIDDEN);
+        }
+        if (($user['status'] ?? '') === 'Rejected') {
+            return $this->errorResponse('Your account has been rejected. Please contact or visit the GSO office for assistance.', [], ResponseInterface::HTTP_UNAUTHORIZED);
+        }
+        if (($user['role'] ?? '') !== 'superadmin') {
+            $systemSettingModel = new \App\Models\SystemSettingModel();
+            if ($systemSettingModel->isMaintenanceActive()) {
+                $maintDetails = $systemSettingModel->getMaintenanceDetails();
+                return $this->errorResponse(
+                    $maintDetails['message'] ?: 'The website is currently under emergency maintenance. Please try again later.',
+                    [
+                        'maintenance_mode'    => true,
+                        'maintenance_details' => $maintDetails,
+                    ],
+                    ResponseInterface::HTTP_SERVICE_UNAVAILABLE
+                );
+            }
         }
 
         // --- Generate Unique Session ID & Enforce "One Session Per User" ---
@@ -827,7 +832,7 @@ class AuthController extends BaseController
 
         // --- Issue HttpOnly Secure Cookie ---
         $expiresIn = $this->jwt->getExpiresIn();
-        $isSecure  = $this->request->isSecure();
+        $isSecure  = $this->isSecureRequest();
         $this->response->setCookie([
             'name'     => 'gso_jwt_token',
             'value'    => $accessToken,
@@ -867,7 +872,7 @@ class AuthController extends BaseController
         $ipAddress = $this->request->getIPAddress();
         $userAgent = substr($this->request->getUserAgent()->getAgentString() ?? '', 0, 255);
 
-        $resendResult = $this->mfaChallengeModel->resendChallenge($tempToken, $ipAddress, $userAgent);
+        $resendResult = $this->mfaChallengeModel->resendChallenge($tempToken, $ipAddress, $userAgent, 'login');
         if (!$resendResult['success']) {
             return $this->errorResponse($resendResult['message'], [], ResponseInterface::HTTP_TOO_MANY_REQUESTS);
         }
@@ -969,7 +974,10 @@ class AuthController extends BaseController
             $ipAddress = $this->request->getIPAddress();
             $userAgent = substr($this->request->getUserAgent()->getAgentString() ?? '', 0, 255);
 
-            $challenge = $this->mfaChallengeModel->createChallenge($userId, $ipAddress, $userAgent, 600);
+            $challenge = $this->mfaChallengeModel->createChallenge($userId, $ipAddress, $userAgent, 600, '2fa_setup');
+            if (empty($challenge['success'])) {
+                return $this->errorResponse('Unable to initiate 2FA setup. Please try again.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            }
             $fullName  = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: 'User';
 
             $emailRes = $this->emailService->sendMfaOtpEmail($email, $fullName, $challenge['otp_code'], 10, true);
@@ -1026,7 +1034,7 @@ class AuthController extends BaseController
             $ipAddress = $this->request->getIPAddress();
             $userAgent = substr($this->request->getUserAgent()->getAgentString() ?? '', 0, 255);
 
-            $resendResult = $this->mfaChallengeModel->resendChallenge($tempToken, $ipAddress, $userAgent);
+            $resendResult = $this->mfaChallengeModel->resendChallenge($tempToken, $ipAddress, $userAgent, '2fa_setup');
             if (!$resendResult['success']) {
                 return $this->errorResponse($resendResult['message'], [], ResponseInterface::HTTP_TOO_MANY_REQUESTS);
             }
@@ -1085,7 +1093,7 @@ class AuthController extends BaseController
                 ], ResponseInterface::HTTP_BAD_REQUEST);
             }
 
-            $result = $this->mfaChallengeModel->verifyChallenge($tempToken, $otpCode);
+            $result = $this->mfaChallengeModel->verifyChallenge($tempToken, $otpCode, '2fa_setup');
             if (!$result['valid']) {
                 $this->activityLogModel->logEvent([
                     'event_type'     => 'AUTH_MFA_SETUP_FAILED',
@@ -1147,6 +1155,23 @@ class AuthController extends BaseController
             $user = $this->userModel->find($userId);
             if (!$user) {
                 return $this->errorResponse('User record not found.', [], ResponseInterface::HTTP_NOT_FOUND);
+            }
+
+            $body            = $this->request->getJSON(true) ?? [];
+            $currentPassword = (string) ($body['current_password'] ?? '');
+            if ($currentPassword === '') {
+                return $this->errorResponse(
+                    'Current password is required to disable Two-Factor Authentication.',
+                    ['current_password' => 'Current password is required.'],
+                    ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
+            if (empty($user['password_hash']) || !password_verify($currentPassword, $user['password_hash'])) {
+                return $this->errorResponse(
+                    'Current password is incorrect.',
+                    ['current_password' => 'Current password is incorrect.'],
+                    ResponseInterface::HTTP_FORBIDDEN
+                );
             }
 
             $this->userModel->update($userId, ['is_mfa_enabled' => 0]);
@@ -1236,7 +1261,7 @@ class AuthController extends BaseController
 
         $jwtPayload = RequestContext::getJwtPayload();
         $isActing   = !empty($jwtPayload['is_acting_head']);
-        $role       = $isActing ? ($jwtPayload['role'] ?? 'admin') : ($user['role'] ?? ($this->request->jwtPayload['role'] ?? ''));
+        $role       = $isActing ? ($jwtPayload['role'] ?? 'admin') : ($user['role'] ?? ($jwtPayload['role'] ?? ''));
 
         $rolePermissionModel = new \App\Models\RolePermissionModel();
         $permissions = !empty($role) ? $rolePermissionModel->getPermissionsForRole($role) : [];
@@ -1271,90 +1296,6 @@ class AuthController extends BaseController
         }
 
         return $this->successResponse('Session is active and valid.', $responsePayload);
-    }
-
-    // -------------------------------------------------------------------------
-    // Forwarding Proxies for Decomposed Controllers (Backward Compatibility)
-    // -------------------------------------------------------------------------
-
-    public function getDelegationUnits(): ResponseInterface
-    {
-        return (new DirectorDelegationController())->initController($this->request, $this->response, $this->logger)->getDelegationUnits();
-    }
-
-    public function assumeUnitHead(): ResponseInterface
-    {
-        return (new DirectorDelegationController())->initController($this->request, $this->response, $this->logger)->assumeUnitHead();
-    }
-
-    public function revertUnitHead(): ResponseInterface
-    {
-        return (new DirectorDelegationController())->initController($this->request, $this->response, $this->logger)->revertUnitHead();
-    }
-
-    public function updateProfile(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->updateProfile();
-    }
-
-    public function changePassword(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->changePassword();
-    }
-
-    public function uploadAvatar(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->uploadAvatar();
-    }
-
-    public function getAvatar(string $userId)
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->getAvatar($userId);
-    }
-
-    public function uploadSignature(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->uploadSignature();
-    }
-
-    public function deleteSignature(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->deleteSignature();
-    }
-
-    public function getSignature(string $userId)
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->getSignature($userId);
-    }
-
-    public function getDocumentSignatures(): ResponseInterface
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->getDocumentSignatures();
-    }
-
-    public function getIdCard(string $userId)
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->getIdCard($userId);
-    }
-
-    public function getIdSelfie(string $userId)
-    {
-        return (new UserProfileController())->initController($this->request, $this->response, $this->logger)->getIdSelfie($userId);
-    }
-
-    public function forgotPassword(): ResponseInterface
-    {
-        return (new PasswordRecoveryController())->initController($this->request, $this->response, $this->logger)->forgotPassword();
-    }
-
-    public function verifyResetToken(): ResponseInterface
-    {
-        return (new PasswordRecoveryController())->initController($this->request, $this->response, $this->logger)->verifyResetToken();
-    }
-
-    public function resetPassword(): ResponseInterface
-    {
-        return (new PasswordRecoveryController())->initController($this->request, $this->response, $this->logger)->resetPassword();
     }
 
     /**

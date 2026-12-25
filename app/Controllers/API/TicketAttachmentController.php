@@ -44,6 +44,29 @@ class TicketAttachmentController extends BaseController
     // -------------------------------------------------------------------------
 
     /**
+     * Verify caller has access to view/upload attachments on a ticket.
+     */
+    private function assertAttachmentTicketAccess(array $ticket, bool $allowAssignedWorker = false): ?ResponseInterface
+    {
+        $userId = $this->currentUserId();
+        $role   = $this->currentUserRole();
+
+        if ((string) ($ticket['user_id'] ?? '') === (string) $userId) {
+            return null;
+        }
+
+        if ($allowAssignedWorker && $role === 'worker' && $this->isWorkerAssignedToTicket((string) $ticket['id'], (string) $userId)) {
+            return null;
+        }
+
+        if (in_array($role, ['admin', 'director', 'superadmin'], true)) {
+            return $this->assertTicketAccess($ticket);
+        }
+
+        return $this->forbiddenResponse('You do not have permission to access files for this ticket.');
+    }
+
+    /**
      * Upload one or more attachments to a specific ticket.
      */
     public function uploadAttachment(string $ticketId): ResponseInterface
@@ -54,11 +77,9 @@ class TicketAttachmentController extends BaseController
             return $this->notFoundResponse('Ticket');
         }
 
-        // Security check: only ticket owner or admins can upload
-        $userId = $this->currentUserId();
-        $role = $this->currentUserRole();
-        if ((string) $ticket['user_id'] !== (string) $userId && !in_array($role, ['admin', 'director', 'superadmin'], true)) {
-            return $this->forbiddenResponse('You do not have permission to upload files to this ticket.');
+        // Security check: only ticket owner or unit-scoped admins/director/superadmin
+        if ($forbidden = $this->assertAttachmentTicketAccess($ticket, false)) {
+            return $forbidden;
         }
 
         $rawAttachments = $this->request->getFileMultiple('attachments');
@@ -100,18 +121,14 @@ class TicketAttachmentController extends BaseController
 
         $allowedExtensions = ['jpg', 'jpeg', 'png', 'webp', 'pdf', 'doc', 'docx', 'xls', 'xlsx'];
         $allowedMimes = [
-            'image/jpeg', 'image/png', 'image/jpg', 'image/webp',
-            'application/pdf', 
-            'application/msword', 
+            'image/jpeg', 'image/png', 'image/webp',
+            'application/pdf',
+            'application/msword', 'application/vnd.ms-office', 'application/CDFV2',
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
             'application/vnd.ms-excel',
             'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             'application/zip',
-            'application/x-zip',
             'application/x-zip-compressed',
-            'application/octet-stream',
-            'application/x-download',
-            'binary/octet-stream'
         ];
 
         foreach ($attachments as $file) {
@@ -126,16 +143,15 @@ class TicketAttachmentController extends BaseController
                     continue;
                 }
 
-                // Validate mime type & extension
+                // Validate extension and server-detected MIME type (never trust client MIME)
                 $mime = $file->getMimeType();
-                $clientMime = $file->getClientMimeType();
 
-                if (!in_array($ext, $allowedExtensions)) {
+                if (!in_array($ext, $allowedExtensions, true)) {
                     $errors[] = $clientName . ' has an unsupported file extension (.' . $ext . ').';
                     continue;
                 }
 
-                if (!in_array($mime, $allowedMimes) && !in_array($clientMime, $allowedMimes)) {
+                if (!in_array($mime, $allowedMimes, true)) {
                     $errors[] = $clientName . ' has an invalid file type (' . $mime . ').';
                     continue;
                 }
@@ -256,10 +272,8 @@ class TicketAttachmentController extends BaseController
             return $this->response->setStatusCode(404)->setBody('Associated ticket not found.');
         }
 
-        // Security check
-        $userId = $this->currentUserId();
-        $role = $this->currentUserRole();
-        if ((string) $ticket['user_id'] !== (string) $userId && !in_array($role, ['admin', 'director', 'superadmin'], true)) {
+        // Security check: owner, unit-scoped admin/director/superadmin, or assigned worker
+        if ($this->assertAttachmentTicketAccess($ticket, true) !== null) {
             return $this->response->setStatusCode(403)->setBody('Forbidden.');
         }
 
@@ -297,13 +311,33 @@ class TicketAttachmentController extends BaseController
             return $this->notFoundResponse('Ticket');
         }
 
+        $userId = (string) ($this->currentUserId() ?? '');
+        $role   = $this->currentUserRole();
+
+        if ($role === 'worker') {
+            if (!$this->isWorkerAssignedToTicket($ticketId, $userId)) {
+                return $this->forbiddenResponse('You are not assigned to this ticket.');
+            }
+        } elseif ($forbidden = $this->assertTicketAccess($ticket)) {
+            return $forbidden;
+        }
+
         $file = $this->request->getFile('accomplishment_report');
         if (!$file || !$file->isValid() || $file->hasMoved()) {
             return $this->errorResponse('Accomplishment report file is required ("accomplishment_report").');
         }
 
+        if ($file->getSizeByUnit('mb') > 5) {
+            return $this->errorResponse('Accomplishment report must not exceed 5MB.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $ext = strtolower($file->getClientExtension());
+        if (!in_array($ext, ['jpg', 'jpeg', 'png', 'webp', 'pdf'], true)) {
+            return $this->errorResponse('Only JPG, PNG, WebP, and PDF files are allowed for accomplishment reports.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
         $securityService = new \App\Libraries\FileSecurityService();
-        $inspection = $securityService->inspectFile($file->getTempName(), $file->getClientName(), $file->getClientMimeType());
+        $inspection = $securityService->inspectFile($file->getTempName(), $file->getClientName(), $file->getMimeType());
         if (!$inspection['safe']) {
             return $this->errorResponse('Security violation: ' . $inspection['reason'], [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
@@ -369,9 +403,7 @@ class TicketAttachmentController extends BaseController
             return $this->response->setStatusCode(404)->setBody('Accomplishment report not found.');
         }
 
-        $userId = $this->currentUserId();
-        $role   = $this->currentUserRole();
-        if ((string)$ticket['user_id'] !== (string)$userId && !in_array($role, ['admin', 'director', 'superadmin'], true)) {
+        if ($this->assertAttachmentTicketAccess($ticket, true) !== null) {
             return $this->response->setStatusCode(403)->setBody('Forbidden.');
         }
 
@@ -395,9 +427,13 @@ class TicketAttachmentController extends BaseController
             default        => 'application/octet-stream',
         };
 
+        $safeFilename = preg_replace('/[^a-zA-Z0-9._-]/', '_', "Accomplishment_Report_{$ticketId}.{$ext}");
+
         return $this->response
             ->setHeader('Content-Type', $mime)
-            ->setHeader('Content-Disposition', 'inline; filename="Accomplishment_Report_' . $ticketId . '.' . $ext . '"')
+            ->setHeader('Content-Disposition', 'attachment; filename="' . $safeFilename . '"')
+            ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+            ->setHeader('X-Content-Type-Options', 'nosniff')
             ->setBody($decrypted);
     }
 

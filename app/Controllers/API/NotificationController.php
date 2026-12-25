@@ -109,37 +109,82 @@ class NotificationController extends BaseController
         if (!empty($missingIndices)) {
             try {
                 $db = \Config\Database::connect();
+                $minTime = null;
+                $maxTime = null;
+                $notifTimes = [];
                 foreach ($missingIndices as $idx) {
-                    $n = $notifications[$idx];
-                    $notifTime = strtotime($n['created_at']);
-                    if (!$notifTime) continue;
-                    $timeFrom = date('Y-m-d H:i:s', $notifTime - 180);
-                    $timeTo   = date('Y-m-d H:i:s', $notifTime + 180);
+                    $t = strtotime($notifications[$idx]['created_at']);
+                    if (!$t) continue;
+                    $notifTimes[$idx] = $t;
+                    if ($minTime === null || $t < $minTime) $minTime = $t;
+                    if ($maxTime === null || $t > $maxTime) $maxTime = $t;
+                }
 
-                    // 1. Check ticket_logs near notification timestamp
-                    $logRow = $db->table('ticket_logs')
-                        ->select('ticket_id')
-                        ->where('created_at >=', $timeFrom)
-                        ->where('created_at <=', $timeTo)
-                        ->orderBy('id', 'DESC')
-                        ->get(1)
-                        ->getRowArray();
+                if ($minTime !== null && $maxTime !== null) {
+                    // 1. Bulk fetch ticket_logs across the min/max notification window, strictly scoped to caller
+                    $userRole   = $this->currentUserRole();
+                    $userUnitId = $this->currentUserUnitId();
+                    $logBuilder = $db->table('ticket_logs tl')
+                        ->select('tl.id, tl.ticket_id, tl.created_at')
+                        ->join('tickets t', 't.id = tl.ticket_id', 'inner')
+                        ->where('tl.created_at >=', date('Y-m-d H:i:s', $minTime - 180))
+                        ->where('tl.created_at <=', date('Y-m-d H:i:s', $maxTime + 180));
 
-                    if (!empty($logRow['ticket_id'])) {
-                        $notifications[$idx]['ticket_id'] = $logRow['ticket_id'];
-                        $ticketIds[] = $logRow['ticket_id'];
-                    } else {
-                        // 2. Fallback: check requester recent tickets
-                        $userTicket = $ticketModel->select('id')
-                            ->where('user_id', $userId)
-                            ->where('updated_at >=', date('Y-m-d H:i:s', $notifTime - 600))
-                            ->where('updated_at <=', date('Y-m-d H:i:s', $notifTime + 600))
-                            ->orderBy('updated_at', 'DESC')
-                            ->first();
+                    if (in_array($userRole, ['student', 'employee'], true)) {
+                        $logBuilder->where('t.user_id', $userId);
+                    } elseif (in_array($userRole, ['admin', 'staff'], true)) {
+                        $logBuilder->groupStart()
+                            ->where('t.unit_id', $userUnitId)
+                            ->orWhere('t.user_id', $userId)
+                            ->groupEnd();
+                    } elseif ($userRole === 'worker') {
+                        $logBuilder->join('ticket_assignments ta', 'ta.ticket_id = t.id', 'left')
+                            ->join('personnel p', 'p.id = ta.personnel_id', 'left')
+                            ->groupStart()
+                                ->where('p.user_id', $userId)
+                                ->orWhere('ta.personnel_id', $userId)
+                            ->groupEnd();
+                    }
 
-                        if (!empty($userTicket['id'])) {
-                            $notifications[$idx]['ticket_id'] = $userTicket['id'];
-                            $ticketIds[] = $userTicket['id'];
+                    $candidateLogs = $logBuilder->orderBy('tl.id', 'DESC')->limit(250)->get()->getResultArray();
+                    foreach ($candidateLogs as &$cl) {
+                        $cl['_ts'] = strtotime((string) ($cl['created_at'] ?? '')) ?: 0;
+                    }
+                    unset($cl);
+
+                    // 2. Bulk fetch requester's tickets updated within the wider fallback window
+                    $candidateTickets = $ticketModel->select('id, updated_at')
+                        ->where('user_id', $userId)
+                        ->where('updated_at >=', date('Y-m-d H:i:s', $minTime - 600))
+                        ->where('updated_at <=', date('Y-m-d H:i:s', $maxTime + 600))
+                        ->orderBy('updated_at', 'DESC')
+                        ->limit(100)
+                        ->findAll();
+                    foreach ($candidateTickets as &$ct) {
+                        $ct['_ts'] = strtotime((string) ($ct['updated_at'] ?? '')) ?: 0;
+                    }
+                    unset($ct);
+
+                    // Match each notification to the closest in-window log/ticket in PHP
+                    foreach ($notifTimes as $idx => $notifTime) {
+                        $matchedTicketId = null;
+                        foreach ($candidateLogs as $cl) {
+                            if ($cl['_ts'] >= $notifTime - 180 && $cl['_ts'] <= $notifTime + 180 && !empty($cl['ticket_id'])) {
+                                $matchedTicketId = $cl['ticket_id'];
+                                break; // already ordered by tl.id DESC
+                            }
+                        }
+                        if (!$matchedTicketId) {
+                            foreach ($candidateTickets as $ct) {
+                                if ($ct['_ts'] >= $notifTime - 600 && $ct['_ts'] <= $notifTime + 600 && !empty($ct['id'])) {
+                                    $matchedTicketId = $ct['id'];
+                                    break; // already ordered by updated_at DESC
+                                }
+                            }
+                        }
+                        if ($matchedTicketId) {
+                            $notifications[$idx]['ticket_id'] = $matchedTicketId;
+                            $ticketIds[] = $matchedTicketId;
                         }
                     }
                 }

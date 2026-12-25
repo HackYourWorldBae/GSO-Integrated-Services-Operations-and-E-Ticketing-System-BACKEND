@@ -63,10 +63,12 @@ final class JwtServiceTest extends CIUnitTestCase
         $access  = $this->service->generateAccessToken(['id' => 'user-1']);
         $refresh = $this->service->generateRefreshToken(['id' => 'user-1']);
 
-        $accessResult  = $this->service->validateToken($access);
-        $refreshResult = $this->service->validateToken($refresh);
+        $accessResult          = $this->service->validateToken($access);
+        $refreshAsAccessResult = $this->service->validateToken($refresh);
+        $refreshResult         = $this->service->validateToken($refresh, 'refresh');
 
         $this->assertTrue($accessResult['valid']);
+        $this->assertFalse($refreshAsAccessResult['valid'], 'Refresh token must NOT be accepted as an access token.');
         $this->assertTrue($refreshResult['valid']);
         $this->assertSame('refresh', $refreshResult['data']['type']);
         $this->assertGreaterThan(

@@ -117,8 +117,8 @@ class TicketQueueController extends BaseController
 
         $unitId = $this->resolveUnitId($unitCode);
 
-        // Self-heal any borrowing tickets that were erroneously assigned to workers
-        \App\Libraries\BorrowingWorkflow::healMisdispatchedBorrowingTickets($unitId);
+        // Throttled self-heal for any erroneously dispatched borrowing tickets (max once / 30 min)
+        \App\Libraries\ScheduledTicketSyncService::runThrottledHealMisdispatched($unitId);
 
         $pg      = $this->paginationParams();
         $tickets = $this->ticketModel->getDispatchQueue($unitId, $pg['limit'], $pg['offset']);
@@ -128,7 +128,7 @@ class TicketQueueController extends BaseController
     }
 
     /**
-     * Get in-progress tickets for a unit (auto-starts tickets scheduled for today).
+     * Get in-progress tickets for a unit (uses cache-throttled bulk auto-start sync).
      */
     public function activeTickets(string $unitCode): ResponseInterface
     {
@@ -138,28 +138,19 @@ class TicketQueueController extends BaseController
 
         $unitId = $this->resolveUnitId($unitCode);
 
-        // Self-heal any borrowing tickets that were erroneously assigned to workers
-        \App\Libraries\BorrowingWorkflow::healMisdispatchedBorrowingTickets($unitId);
+        // Cache-throttled bulk sync (max once / 5 min for auto-start, 30 min for self-heal)
+        \App\Libraries\ScheduledTicketSyncService::runThrottledHealMisdispatched($unitId);
+        \App\Libraries\ScheduledTicketSyncService::runThrottledAutoStart($unitId, $this->currentUserId());
+
         $pg      = $this->paginationParams();
         $tickets = $this->ticketModel->getActiveTickets($unitId, $pg['limit'], $pg['offset']);
         $tickets = $this->enrichTickets($tickets);
 
-        $today = date('Y-m-d');
-
-        $personnelModel = new \App\Models\PersonnelModel();
-        $assignmentModel = new \App\Models\TicketAssignmentModel();
-        $logModel = new \App\Models\TicketLogModel();
-
         foreach ($tickets as &$ticket) {
-            $currentStep = (int) $ticket['current_step'];
-            $needsStart = ($currentStep === 4);
-
             // Borrowing requests are date-driven by pickup date and move only via
             // explicit pickup action — never auto-start them into Active/In Progress.
-            $isBorrowing = BorrowingWorkflow::isBorrowingTicket($ticket);
+            $isBorrowing = BorrowingWorkflow::isBorrowingTicket($ticket, false);
             if ($isBorrowing) {
-                // Self-heal tickets marked ready before the step-4 fix: awaiting
-                // pickup must stay scheduled, never Active/In Progress.
                 $bStatus = strtolower((string) ($ticket['borrowing']['status'] ?? ''));
                 if (in_array($bStatus, ['inventory_assigned', 'ready_for_pickup'], true) && (int) $ticket['current_step'] === 5) {
                     $this->ticketModel->update($ticket['id'], [
@@ -168,52 +159,6 @@ class TicketQueueController extends BaseController
                         'updated_at'   => date('Y-m-d H:i:s'),
                     ]);
                     $ticket['current_step'] = 4;
-                }
-                continue;
-            }
-            
-            if ($needsStart && !empty($ticket['assignment']['implementation_date'])) {
-                if ($ticket['assignment']['implementation_date'] <= $today) {
-                    $workerStatus = 'working';
-                    $statusLabel  = 'Job Started';
-                    $newStep      = 5;
-                    $now          = date('Y-m-d H:i:s');
-
-                    $this->ticketModel->update($ticket['id'], [
-                        'status_label' => $statusLabel,
-                        'current_step' => $newStep,
-                        'updated_at'   => $now,
-                    ]);
-
-                    $assignments = $assignmentModel->getByTicket($ticket['id']);
-                    foreach ($assignments as $assignment) {
-                        if (!empty($assignment['personnel_id'])) {
-                            $personnelModel->update($assignment['personnel_id'], [
-                                'status'     => $workerStatus,
-                                'updated_at' => $now,
-                            ]);
-                        }
-                        // Stamp dispatched_at if not yet set
-                        if (empty($assignment['dispatched_at'])) {
-                            $implDate = $ticket['assignment']['implementation_date'] ?? null;
-                            if ($implDate && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($implDate))) {
-                                $dispatchedTime = trim($implDate) . ' 08:00:00';
-                            } else {
-                                $dispatchedTime = $now;
-                            }
-                            $assignmentModel->update($assignment['id'], [
-                                'dispatched_at' => $dispatchedTime,
-                            ]);
-                            if (isset($ticket['assignment']['id']) && $ticket['assignment']['id'] == $assignment['id']) {
-                                $ticket['assignment']['dispatched_at'] = $dispatchedTime;
-                            }
-                        }
-                    }
-
-                    $logModel->logAction($ticket['id'], $this->currentUserId(), 'Job Started', "System automatically started the job based on implementation date.");
-                    
-                    $ticket['current_step'] = $newStep;
-                    $ticket['status_label'] = $statusLabel;
                 }
             }
         }
@@ -313,7 +258,7 @@ class TicketQueueController extends BaseController
 
         // For staff roles, also ensure unit jurisdiction (director has campus-wide access).
         // Collaborating units may view joint tickets via assertTicketAccess.
-        if ($this->isStaffRole() && $role === 'admin') {
+        if ($this->isStaffRole() && in_array($role, ['admin', 'staff'], true)) {
             if ($forbidden = $this->assertTicketAccess($ticket)) {
                 return $forbidden;
             }
@@ -324,8 +269,15 @@ class TicketQueueController extends BaseController
         $ticket   = $enriched[0];
 
         // Attachments
-        $attachmentModel      = new TicketAttachmentModel();
+        $attachmentModel       = new TicketAttachmentModel();
         $ticket['attachments'] = $attachmentModel->getByTicket($ticketId);
+
+        // Strip staff-only operational attachments for non-staff requestors
+        if (!$this->isStaffRole()) {
+            $tmp = [$ticket];
+            $this->filterRequesterAttachments($tmp);
+            $ticket = $tmp[0];
+        }
 
         // Logs
         $ticket['logs'] = $this->logModel->getByTicket($ticketId);
@@ -375,7 +327,7 @@ class TicketQueueController extends BaseController
 
         // For staff roles, also ensure unit jurisdiction (director has campus-wide access).
         // Collaborating units may view joint ticket logs via assertTicketAccess.
-        if ($this->isStaffRole() && $role === 'admin') {
+        if ($this->isStaffRole() && in_array($role, ['admin', 'staff'], true)) {
             if ($forbidden = $this->assertTicketAccess($ticket)) {
                 return $forbidden;
             }

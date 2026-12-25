@@ -747,4 +747,76 @@ class UserProfileController extends BaseController
     {
         return $this->getIdCard($userId, 'selfie');
     }
+
+    /**
+     * Fetch the authenticated user's active session metadata and last 5 security events.
+     * GET /api/v1/auth/security-summary
+     */
+    public function securitySummary(): ResponseInterface
+    {
+        $userId = $this->currentUserId();
+        if (!$userId) {
+            return $this->errorResponse('Unauthenticated.', [], ResponseInterface::HTTP_UNAUTHORIZED);
+        }
+
+        $db      = \Config\Database::connect();
+        $session = null;
+
+        try {
+            if ($db->tableExists('user_sessions')) {
+                $actCol = $db->fieldExists('last_activity', 'user_sessions')
+                    ? 'last_activity'
+                    : ($db->fieldExists('last_active', 'user_sessions') ? 'last_active' : 'created_at');
+
+                $row = $db->table('user_sessions')
+                    ->select("ip_address, user_agent, created_at, {$actCol} AS last_activity")
+                    ->where('user_id', $userId)
+                    ->orderBy('created_at', 'DESC')
+                    ->get(1)
+                    ->getRowArray();
+
+                if ($row) {
+                    $session = [
+                        'ip_address'     => $row['ip_address'] ?? null,
+                        'device_summary' => AccountActivityLogModel::parseDeviceSummary($row['user_agent'] ?? ''),
+                        'created_at'     => $row['created_at'] ?? null,
+                        'last_activity'  => $row['last_activity'] ?? null,
+                    ];
+                }
+            }
+        } catch (\Throwable $e) {
+            log_message('error', '[UserProfileController::securitySummary] session query failed: ' . $e->getMessage());
+        }
+
+        $recentActivity = [];
+        try {
+            if ($db->tableExists('account_activity_logs')) {
+                $recentActivity = $db->table('account_activity_logs')
+                    ->select('id, event_type, severity, device_summary, ip_address, details, created_at')
+                    ->groupStart()
+                        ->where('actor_id', $userId)
+                        ->orWhere('target_user_id', $userId)
+                    ->groupEnd()
+                    ->whereIn('event_type', [
+                        'AUTH_LOGIN_SUCCESS',
+                        'AUTH_LOGIN_FAILED',
+                        'ACCOUNT_PASSWORD_CHANGED',
+                        'AUTH_2FA_ENABLED',
+                        'AUTH_2FA_DISABLED',
+                        'ACCOUNT_PROFILE_UPDATED',
+                    ])
+                    ->orderBy('created_at', 'DESC')
+                    ->limit(5)
+                    ->get()
+                    ->getResultArray();
+            }
+        } catch (\Throwable $e) {
+            log_message('error', '[UserProfileController::securitySummary] activity query failed: ' . $e->getMessage());
+        }
+
+        return $this->successResponse('Security summary retrieved successfully.', [
+            'session'         => $session,
+            'recent_activity' => $recentActivity,
+        ]);
+    }
 }

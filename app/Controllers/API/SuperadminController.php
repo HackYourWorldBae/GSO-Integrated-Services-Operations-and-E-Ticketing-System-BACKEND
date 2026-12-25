@@ -149,10 +149,15 @@ class SuperadminController extends BaseController
     public function users(): ResponseInterface
     {
         try {
-            $search = $this->request->getGet('search');
-            $role   = $this->request->getGet('role');
-            $unitId = $this->request->getGet('unit_id');
-            $status = $this->request->getGet('status');
+            $search       = $this->request->getGet('search');
+            $role         = $this->request->getGet('role');
+            $unitId       = $this->request->getGet('unit_id');
+            $status       = $this->request->getGet('status');
+            $verification = $this->request->getGet('verification');
+            $lockedParam  = $this->request->getGet('locked');
+            $lockedOnly   = in_array(strtolower((string) $lockedParam), ['1', 'true', 'yes'], true);
+            $sortBy       = (string) ($this->request->getGet('sort_by') ?? 'created_at');
+            $sortDir      = (string) ($this->request->getGet('sort_dir') ?? 'DESC');
 
             $page    = max(1, (int) ($this->request->getGet('page') ?? 1));
             $perPage = min(100, max(5, (int) ($this->request->getGet('per_page') ?? 15)));
@@ -160,13 +165,13 @@ class SuperadminController extends BaseController
 
             $users = [];
             try {
-                $users = $this->userModel->getUsersList($search, $role, $unitId, $status, $perPage, $offset);
+                $users = $this->userModel->getUsersList($search, $role, $unitId, $status, $perPage, $offset, $verification, $lockedOnly, $sortBy, $sortDir);
             } catch (\Throwable $eList) {
                 log_message('error', '[SuperadminController::users] getUsersList failed: ' . $eList->getMessage());
             }
 
             // If empty and without filtering criteria, guarantee fallback retrieval
-            if (empty($users) && empty($search) && (empty($role) || $role === 'all') && (empty($unitId) || $unitId === 'all') && (empty($status) || $status === 'all')) {
+            if (empty($users) && empty($search) && (empty($role) || $role === 'all') && (empty($unitId) || $unitId === 'all') && (empty($status) || $status === 'all') && empty($verification) && !$lockedOnly) {
                 try {
                     $db = \Config\Database::connect();
                     $raw = $db->table('users')->orderBy('created_at', 'DESC')->get($perPage, $offset)->getResultArray();
@@ -182,7 +187,7 @@ class SuperadminController extends BaseController
 
             $total = 0;
             try {
-                $total = $this->userModel->getUsersCount($search, $role, $unitId, $status);
+                $total = $this->userModel->getUsersCount($search, $role, $unitId, $status, $verification, $lockedOnly);
             } catch (\Throwable $eCount) {
                 log_message('error', '[SuperadminController::users] getUsersCount failed: ' . $eCount->getMessage());
                 $total = count($users);
@@ -1048,27 +1053,61 @@ class SuperadminController extends BaseController
      */
     public function auditLogs(): ResponseInterface
     {
-        $search = $this->request->getGet('search');
-        $limit  = min(100, max(5, (int) ($this->request->getGet('limit') ?? 25)));
-        $offset = max(0, (int) ($this->request->getGet('offset') ?? 0));
+        $search   = $this->request->getGet('search');
+        $dateFrom = $this->request->getGet('date_from');
+        $dateTo   = $this->request->getGet('date_to');
+        $unitRaw  = trim((string) ($this->request->getGet('unit_id') ?? ''));
+        $action   = trim((string) ($this->request->getGet('action') ?? ''));
+        $isExport = in_array(strtolower((string) $this->request->getGet('export')), ['1', 'true', 'yes'], true);
+        $maxLimit = $isExport ? 5000 : 100;
+        $limit    = min($maxLimit, max(5, (int) ($this->request->getGet('limit') ?? 25)));
+        $offset   = max(0, (int) ($this->request->getGet('offset') ?? 0));
+
+        $unitId = null;
+        if ($unitRaw !== '' && strtolower($unitRaw) !== 'all') {
+            $unitCodeMap = ['FGMU' => 1, 'LEAU' => 2, 'SSU' => 3];
+            $upperUnit = strtoupper($unitRaw);
+            if (isset($unitCodeMap[$upperUnit])) {
+                $unitId = $unitCodeMap[$upperUnit];
+            } elseif (ctype_digit($unitRaw)) {
+                $unitId = (int) $unitRaw;
+            }
+        }
 
         $db = Database::connect();
 
-        $builder = $db->table('ticket_logs')
-                      ->select('ticket_logs.*, users.first_name, users.last_name, users.email, users.role as user_role, tickets.status as ticket_status, tickets.location as college_building, tickets.location, tickets.office_room, tickets.title as ticket_title, tickets.service_type')
-                      ->join('users', 'users.id = ticket_logs.user_id', 'left')
-                      ->join('tickets', 'tickets.id = ticket_logs.ticket_id', 'left');
+        $applyTicketFilters = function ($b) use ($search, $dateFrom, $dateTo, $unitId, $action) {
+            if (!empty($search)) {
+                $b->groupStart()
+                  ->like('ticket_logs.ticket_id', $search)
+                  ->orLike('ticket_logs.action', $search)
+                  ->orLike('ticket_logs.details', $search)
+                  ->orLike('users.first_name', $search)
+                  ->orLike('users.last_name', $search)
+                  ->orLike('users.email', $search)
+                  ->groupEnd();
+            }
+            if ($unitId !== null) {
+                $b->where('tickets.unit_id', $unitId);
+            }
+            if ($action !== '' && strtolower($action) !== 'all') {
+                $b->like('ticket_logs.action', $action);
+            }
+            if (!empty($dateFrom)) {
+                $b->where('ticket_logs.created_at >=', $dateFrom . ' 00:00:00');
+            }
+            if (!empty($dateTo)) {
+                $b->where('ticket_logs.created_at <=', $dateTo . ' 23:59:59');
+            }
+        };
 
-        if (!empty($search)) {
-            $builder->groupStart()
-                    ->like('ticket_logs.ticket_id', $search)
-                    ->orLike('ticket_logs.action', $search)
-                    ->orLike('ticket_logs.details', $search)
-                    ->orLike('users.first_name', $search)
-                    ->orLike('users.last_name', $search)
-                    ->orLike('users.email', $search)
-                    ->groupEnd();
-        }
+        $builder = $db->table('ticket_logs')
+                      ->select('ticket_logs.*, users.first_name, users.last_name, users.email, users.role as user_role, tickets.unit_id, units.code as unit_code, tickets.status as ticket_status, tickets.location as college_building, tickets.location, tickets.office_room, tickets.title as ticket_title, tickets.service_type')
+                      ->join('users', 'users.id = ticket_logs.user_id', 'left')
+                      ->join('tickets', 'tickets.id = ticket_logs.ticket_id', 'left')
+                      ->join('units', 'units.id = tickets.unit_id', 'left');
+
+        $applyTicketFilters($builder);
 
         $logs = $builder->orderBy('ticket_logs.created_at', 'DESC')
                         ->limit($limit, $offset)
@@ -1079,16 +1118,7 @@ class SuperadminController extends BaseController
                            ->join('users', 'users.id = ticket_logs.user_id', 'left')
                            ->join('tickets', 'tickets.id = ticket_logs.ticket_id', 'left');
 
-        if (!empty($search)) {
-            $countBuilder->groupStart()
-                         ->like('ticket_logs.ticket_id', $search)
-                         ->orLike('ticket_logs.action', $search)
-                         ->orLike('ticket_logs.details', $search)
-                         ->orLike('users.first_name', $search)
-                         ->orLike('users.last_name', $search)
-                         ->orLike('users.email', $search)
-                         ->groupEnd();
-        }
+        $applyTicketFilters($countBuilder);
         $total = $countBuilder->countAllResults();
 
         return $this->successResponse('Audit logs retrieved successfully.', [
@@ -1127,30 +1157,96 @@ class SuperadminController extends BaseController
      */
     public function accountActivityLogs(): ResponseInterface
     {
-        $search    = $this->request->getGet('search');
-        $severity  = $this->request->getGet('severity');
-        $eventType = $this->request->getGet('event_type');
-        $category  = $this->request->getGet('category');
-        $dateFrom  = $this->request->getGet('date_from');
-        $dateTo    = $this->request->getGet('date_to');
-        $limit     = min(100, max(5, (int) ($this->request->getGet('limit') ?? 25)));
-        $offset    = max(0, (int) ($this->request->getGet('offset') ?? 0));
+        $search         = $this->request->getGet('search');
+        $severity       = $this->request->getGet('severity');
+        $eventType      = $this->request->getGet('event_type');
+        $category       = $this->request->getGet('category');
+        $dateFrom       = $this->request->getGet('date_from');
+        $dateTo         = $this->request->getGet('date_to');
+        $targetUserId   = $this->request->getGet('target_user_id');
+        $includeSystem  = in_array(strtolower((string) $this->request->getGet('include_system_backup')), ['1', 'true', 'yes'], true);
+        $includeSummary = in_array(strtolower((string) $this->request->getGet('include_summary')), ['1', 'true', 'yes'], true);
+        $isExport       = in_array(strtolower((string) $this->request->getGet('export')), ['1', 'true', 'yes'], true);
+        $maxLimit       = $isExport ? 5000 : 100;
+        $limit          = min($maxLimit, max(5, (int) ($this->request->getGet('limit') ?? 25)));
+        $offset         = max(0, (int) ($this->request->getGet('offset') ?? 0));
 
         $filters = array_filter([
-            'search'     => $search,
-            'severity'   => $severity,
-            'event_type' => $eventType,
-            'category'   => $category,
-            'date_from'  => $dateFrom,
-            'date_to'    => $dateTo,
+            'search'                => $search,
+            'severity'              => $severity,
+            'event_type'            => $eventType,
+            'category'              => $category,
+            'date_from'             => $dateFrom,
+            'date_to'               => $dateTo,
+            'target_user_id'        => $targetUserId,
+            'include_system_backup' => $includeSystem ? true : null,
         ]);
 
         $result = $this->activityLogModel->getFilteredLogs($filters, $limit, $offset);
 
-        return $this->successResponse('Account activity logs retrieved successfully.', [
+        $responseData = [
             'logs'  => $result['logs'],
             'total' => $result['total'],
-        ]);
+        ];
+
+        if ($includeSummary) {
+            $responseData['summary'] = $this->activityLogModel->getSecurityTriageSummary(7);
+        }
+
+        return $this->successResponse('Account activity logs retrieved successfully.', $responseData);
+    }
+
+    /**
+     * Record sensitive audit access events (PII unmasking, CSV exports).
+     * POST /api/v1/superadmin/audit-logs/log-access
+     */
+    public function logAuditAccess(): ResponseInterface
+    {
+        $body   = $this->request->getJSON(true) ?? [];
+        $action = trim((string) ($body['action'] ?? ''));
+
+        if (!in_array($action, ['unmask_pii', 'export_csv'], true)) {
+            return $this->errorResponse('Invalid audit access action.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $scope       = trim((string) ($body['scope'] ?? 'security'));
+        $reason      = substr(trim((string) ($body['reason'] ?? '')), 0, 250);
+        $recordCount = isset($body['record_count']) ? (int) $body['record_count'] : null;
+        $masked      = isset($body['masked']) ? (bool) $body['masked'] : null;
+        $actorId     = $this->currentUserId();
+
+        if ($action === 'unmask_pii') {
+            $details = 'System Admin revealed masked PII in the Audit Center' . ($reason !== '' ? ". Reason: {$reason}" : '.');
+            $this->activityLogModel->logEvent([
+                'event_type'     => 'AUDIT_PII_UNMASKED',
+                'severity'       => 'notice',
+                'actor_id'       => $actorId,
+                'target_user_id' => $actorId,
+                'details'        => $details,
+                'metadata'       => array_filter([
+                    'scope'  => $scope,
+                    'reason' => $reason !== '' ? $reason : null,
+                ], fn($v) => $v !== null),
+            ]);
+        } else {
+            $maskLabel = $masked === false ? 'unmasked' : 'masked';
+            $countPart = $recordCount !== null ? " ({$recordCount} rows)" : '';
+            $details   = "System Admin exported {$scope} audit logs as CSV{$countPart} [{$maskLabel}].";
+            $this->activityLogModel->logEvent([
+                'event_type'     => 'AUDIT_LOG_EXPORTED',
+                'severity'       => 'info',
+                'actor_id'       => $actorId,
+                'target_user_id' => $actorId,
+                'details'        => $details,
+                'metadata'       => array_filter([
+                    'scope'        => $scope,
+                    'record_count' => $recordCount,
+                    'masked'       => $masked,
+                ], fn($v) => $v !== null),
+            ]);
+        }
+
+        return $this->successResponse('Audit access event recorded.');
     }
 
     /**

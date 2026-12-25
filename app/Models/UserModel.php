@@ -279,7 +279,7 @@ class UserModel extends Model
      * Query users with filters, search, and pagination for Superadmin management.
      * Enriched with real-time session tracking and 6-month inactivity indicators.
      */
-    public function getUsersList(?string $search = null, ?string $role = null, ?string $unitId = null, ?string $status = null, int $limit = 20, int $offset = 0): array
+    public function getUsersList(?string $search = null, ?string $role = null, ?string $unitId = null, ?string $status = null, int $limit = 20, int $offset = 0, ?string $verification = null, bool $lockedOnly = false, string $sortBy = 'created_at', string $sortDir = 'DESC'): array
     {
         try {
             $caps = $this->getSchemaCapabilities();
@@ -319,6 +319,10 @@ class UserModel extends Model
             if (!empty($role) && $role !== 'all') {
                 if ($role === 'personnel' || $role === 'worker') {
                     $builder->whereIn('users.role', ['worker', 'personnel']);
+                } elseif ($role === 'internal') {
+                    $builder->whereIn('users.role', ['superadmin', 'director', 'admin', 'staff', 'worker', 'personnel']);
+                } elseif ($role === 'requestors') {
+                    $builder->whereIn('users.role', ['student', 'employee']);
                 } else {
                     $builder->where('users.role', $role);
                 }
@@ -336,7 +340,26 @@ class UserModel extends Model
                 $builder->where('users.status', $status);
             }
 
-            $users = $builder->orderBy('users.created_at', 'DESC')
+            if ($verification === 'unverified') {
+                $builder->whereIn('users.role', ['student', 'employee'])
+                        ->where('users.is_verified', 0);
+            } elseif ($verification === 'verified') {
+                $builder->where('users.is_verified', 1);
+            }
+
+            if ($lockedOnly) {
+                $builder->where('users.lockout_until IS NOT NULL', null, false)
+                        ->where('users.lockout_until >', date('Y-m-d H:i:s'));
+            }
+
+            $allowedSorts = ['created_at', 'first_name', 'last_login_at'];
+            $safeSortBy   = in_array($sortBy, $allowedSorts, true) ? $sortBy : 'created_at';
+            if ($safeSortBy === 'last_login_at' && empty($caps['has_last_login_at'])) {
+                $safeSortBy = 'created_at';
+            }
+            $safeSortDir = strtoupper($sortDir) === 'ASC' ? 'ASC' : 'DESC';
+
+            $users = $builder->orderBy("users.{$safeSortBy}", $safeSortDir)
                              ->get($limit, $offset)
                              ->getResultArray();
 
@@ -656,7 +679,7 @@ class UserModel extends Model
     /**
      * Count total users matching filters.
      */
-    public function getUsersCount(?string $search = null, ?string $role = null, ?string $unitId = null, ?string $status = null): int
+    public function getUsersCount(?string $search = null, ?string $role = null, ?string $unitId = null, ?string $status = null, ?string $verification = null, bool $lockedOnly = false): int
     {
         try {
             $caps = $this->getSchemaCapabilities();
@@ -694,6 +717,10 @@ class UserModel extends Model
             if (!empty($role) && $role !== 'all') {
                 if ($role === 'personnel' || $role === 'worker') {
                     $builder->whereIn('users.role', ['worker', 'personnel']);
+                } elseif ($role === 'internal') {
+                    $builder->whereIn('users.role', ['superadmin', 'director', 'admin', 'staff', 'worker', 'personnel']);
+                } elseif ($role === 'requestors') {
+                    $builder->whereIn('users.role', ['student', 'employee']);
                 } else {
                     $builder->where('users.role', $role);
                 }
@@ -709,6 +736,18 @@ class UserModel extends Model
 
             if (!empty($status) && $status !== 'all') {
                 $builder->where('users.status', $status);
+            }
+
+            if ($verification === 'unverified') {
+                $builder->whereIn('users.role', ['student', 'employee'])
+                        ->where('users.is_verified', 0);
+            } elseif ($verification === 'verified') {
+                $builder->where('users.is_verified', 1);
+            }
+
+            if ($lockedOnly) {
+                $builder->where('users.lockout_until IS NOT NULL', null, false)
+                        ->where('users.lockout_until >', date('Y-m-d H:i:s'));
             }
 
             return (int) $builder->countAllResults();
@@ -735,6 +774,7 @@ class UserModel extends Model
         $pendingUsers   = 0;
         $suspendedUsers = 0;
         $archivedUsers  = 0;
+        $rejectedUsers  = 0;
 
         $roleBreakdown = [
             'superadmin' => 0,
@@ -760,6 +800,8 @@ class UserModel extends Model
                 $suspendedUsers += $cnt;
             } elseif ($status === 'Archived') {
                 $archivedUsers += $cnt;
+            } elseif ($status === 'Rejected') {
+                $rejectedUsers += $cnt;
             }
 
             if ($role === 'worker' || $role === 'personnel') {
@@ -769,13 +811,33 @@ class UserModel extends Model
             }
         }
 
+        $unverifiedUsers = 0;
+        $lockedUsers     = 0;
+        try {
+            $unverifiedUsers = (int) $db->table('users')
+                ->whereIn('role', ['student', 'employee'])
+                ->where('is_verified', 0)
+                ->where('status !=', 'Rejected')
+                ->countAllResults();
+        } catch (\Throwable $ignored) {}
+
+        try {
+            $lockedUsers = (int) $db->table('users')
+                ->where('lockout_until IS NOT NULL', null, false)
+                ->where('lockout_until >', date('Y-m-d H:i:s'))
+                ->countAllResults();
+        } catch (\Throwable $ignored) {}
+
         return [
-            'total_users'     => $totalUsers,
-            'active_users'    => $activeUsers,
-            'pending_users'   => $pendingUsers,
-            'suspended_users' => $suspendedUsers,
-            'archived_users'  => $archivedUsers,
-            'by_role'         => $roleBreakdown,
+            'total_users'      => $totalUsers,
+            'active_users'     => $activeUsers,
+            'pending_users'    => $pendingUsers,
+            'suspended_users'  => $suspendedUsers,
+            'archived_users'   => $archivedUsers,
+            'rejected_users'   => $rejectedUsers,
+            'unverified_users' => $unverifiedUsers,
+            'locked_users'     => $lockedUsers,
+            'by_role'          => $roleBreakdown,
         ];
     }
 

@@ -64,6 +64,7 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
         $routes->delete('auth/signature',        'UserProfileController::deleteSignature');
         $routes->get('auth/signature/(:segment)','UserProfileController::getSignature/$1');
         $routes->get('auth/document-signatures', 'UserProfileController::getDocumentSignatures');
+        $routes->get('auth/security-summary',    'UserProfileController::securitySummary');
 
         // -- Two-Factor Authentication (2FA Setup & Security Controls) --
         $routes->post('auth/2fa/send-otp',    'AuthController::send2faSetupOtp');
@@ -231,6 +232,7 @@ $routes->group('api/v1', ['namespace' => 'App\Controllers\API'], function ($rout
         $routes->match(['patch', 'post', 'put'], 'superadmin/users/(:segment)/status', 'SuperadminController::updateStatus/$1', ['filter' => 'role:superadmin']);
         $routes->post('superadmin/users/(:segment)/unlock', 'SuperadminController::unlockUser/$1', ['filter' => 'role:superadmin']);
         $routes->get('superadmin/audit-logs',             'SuperadminController::auditLogs',      ['filter' => 'role:superadmin']);
+        $routes->post('superadmin/audit-logs/log-access', 'SuperadminController::logAuditAccess', ['filter' => 'role:superadmin']);
         $routes->get('superadmin/account-activity-logs',  'SuperadminController::accountActivityLogs', ['filter' => 'role:superadmin']);
 
         // -- Emergency Maintenance Mode (Superadmin) --

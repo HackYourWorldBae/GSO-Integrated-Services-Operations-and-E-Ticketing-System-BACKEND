@@ -276,10 +276,65 @@ class AccountActivityLogModel extends Model
     }
 
     /**
+     * Compute a compact security triage summary for the Audit Center header strip.
+     */
+    public function getSecurityTriageSummary(int $days = 7): array
+    {
+        $this->ensureTableExists();
+        $days = max(1, min(90, $days));
+        $since = date('Y-m-d H:i:s', strtotime("-{$days} days"));
+        $db = $this->db;
+
+        $summary = [
+            'critical'        => 0,
+            'lockouts'        => 0,
+            'failed_logins'   => 0,
+            'account_changes' => 0,
+            'window_days'     => $days,
+        ];
+
+        try {
+            $summary['critical'] = (int) $db->table($this->table)
+                ->where('created_at >=', $since)
+                ->where('severity', 'critical')
+                ->notLike('event_type', 'SYSTEM_BACKUP_', 'after')
+                ->notLike('event_type', 'SYSTEM_RESTORE_', 'after')
+                ->countAllResults();
+
+            $summary['lockouts'] = (int) $db->table($this->table)
+                ->where('created_at >=', $since)
+                ->where('event_type', 'AUTH_LOCKOUT')
+                ->countAllResults();
+
+            $summary['failed_logins'] = (int) $db->table($this->table)
+                ->where('created_at >=', $since)
+                ->where('event_type', 'AUTH_LOGIN_FAILED')
+                ->countAllResults();
+
+            $summary['account_changes'] = (int) $db->table($this->table)
+                ->where('created_at >=', $since)
+                ->whereIn('event_type', ['ACCOUNT_DELETED', 'ACCOUNT_STATUS_CHANGED', 'ACCOUNT_UPDATED', 'RBAC_UPDATED'])
+                ->countAllResults();
+        } catch (\Throwable $e) {
+            log_message('error', '[AccountActivityLogModel::getSecurityTriageSummary] ' . $e->getMessage());
+        }
+
+        return $summary;
+    }
+
+    /**
      * Apply filter criteria to query builder.
      */
     private function applyFilters(&$builder, array $filters): void
     {
+        if (!empty($filters['target_user_id'])) {
+            $uid = (string) $filters['target_user_id'];
+            $builder->groupStart()
+                ->where('account_activity_logs.actor_id', $uid)
+                ->orWhere('account_activity_logs.target_user_id', $uid)
+                ->groupEnd();
+        }
+
         if (!empty($filters['search'])) {
             $search = trim($filters['search']);
             $builder->groupStart()
@@ -305,8 +360,9 @@ class AccountActivityLogModel extends Model
             $builder->where('account_activity_logs.event_type', $filters['event_type']);
         }
 
-        // Separate backup & disaster recovery audit logs: only viewable in the Backup & Restore console
-        if (empty($filters['include_system_backup']) && (empty($filters['event_type']) || !str_starts_with((string)$filters['event_type'], 'SYSTEM_'))) {
+        // Separate backup & disaster recovery audit logs: shown in DR console and Audit Center System tab
+        $isSystemTab = (($filters['category'] ?? '') === 'system');
+        if (!$isSystemTab && empty($filters['include_system_backup']) && (empty($filters['event_type']) || !str_starts_with((string) $filters['event_type'], 'SYSTEM_'))) {
             $builder->notLike('account_activity_logs.event_type', 'SYSTEM_BACKUP_', 'after');
             $builder->notLike('account_activity_logs.event_type', 'SYSTEM_RESTORE_', 'after');
         }
@@ -320,7 +376,14 @@ class AccountActivityLogModel extends Model
                     $builder->like('account_activity_logs.event_type', 'ACCOUNT_', 'after');
                     break;
                 case 'security':
-                    $builder->whereIn('account_activity_logs.event_type', ['AUTH_LOCKOUT', 'AUTH_UNLOCK', 'ACCOUNT_STATUS_CHANGED', 'ACCOUNT_DELETED', 'RBAC_UPDATED']);
+                    $builder->whereIn('account_activity_logs.event_type', ['AUTH_LOCKOUT', 'AUTH_UNLOCK', 'ACCOUNT_STATUS_CHANGED', 'ACCOUNT_DELETED', 'RBAC_UPDATED', 'AUDIT_PII_UNMASKED', 'AUDIT_LOG_EXPORTED']);
+                    break;
+                case 'system':
+                    $builder->groupStart()
+                        ->like('account_activity_logs.event_type', 'SYSTEM_BACKUP_', 'after')
+                        ->orLike('account_activity_logs.event_type', 'SYSTEM_RESTORE_', 'after')
+                        ->orLike('account_activity_logs.event_type', 'MAINTENANCE_MODE_', 'after')
+                        ->groupEnd();
                     break;
             }
         }

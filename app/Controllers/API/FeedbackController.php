@@ -53,11 +53,15 @@ class FeedbackController extends BaseController
      */
     public function submit(): ResponseInterface
     {
-        $body     = $this->request->getJSON(true) ?? [];
-        $userId   = $this->currentUserId();
-        $ticketId = sanitize_string($body['ticket_id'] ?? '');
+        $body   = $this->request->getJSON(true) ?? [];
+        $userId = $this->currentUserId();
 
         // --- Validate ticket_id ---
+        $rawTicketId = $body['ticket_id'] ?? null;
+        if ($rawTicketId !== null && !is_string($rawTicketId) && !is_numeric($rawTicketId)) {
+            return $this->errorResponse('ticket_id must be a valid string.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        $ticketId = sanitize_string($rawTicketId !== null ? (string) $rawTicketId : '');
         if (empty($ticketId)) {
             return $this->errorResponse('ticket_id is required.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
@@ -83,14 +87,22 @@ class FeedbackController extends BaseController
         }
 
         // --- Validate Remarks (Mandatory Policy) ---
-        $remarks = trim(sanitize_string($body['remarks'] ?? ''));
+        $rawRemarks = $body['remarks'] ?? '';
+        if (!is_string($rawRemarks) && !is_numeric($rawRemarks)) {
+            return $this->errorResponse('remarks must be a valid string.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        $remarks = trim(sanitize_string((string) $rawRemarks));
         if ($remarks === '') {
             return $this->errorResponse('Remarks are required for evaluation. Please provide your comments or feedback.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
         }
 
         // --- Validate Ratings ---
-        $ratingFields     = ['quality_rating', 'efficiency_rating', 'timeliness_rating'];
-        $completionStatus = sanitize_string($body['completion_status'] ?? 'on-time');
+        $ratingFields        = ['quality_rating', 'efficiency_rating', 'timeliness_rating'];
+        $rawCompletionStatus = $body['completion_status'] ?? 'on-time';
+        if (!is_string($rawCompletionStatus)) {
+            return $this->errorResponse('Invalid completion_status value.', [], ResponseInterface::HTTP_UNPROCESSABLE_ENTITY);
+        }
+        $completionStatus = sanitize_string($rawCompletionStatus);
 
         $validCompletionStatuses = ['early', 'on-time', 'beyond-time', 'not-completed'];
         if (!in_array($completionStatus, $validCompletionStatuses, true)) {
@@ -123,86 +135,100 @@ class FeedbackController extends BaseController
         }
 
         $db = Database::connect();
-        $db->transStart();
+        try {
+            $db->transStart();
 
-        // --- Insert Feedback ---
-        $feedbackId = $this->feedbackModel->insert(array_merge([
-            'ticket_id'         => $ticketId,
-            'user_id'           => $userId,
-            'completion_status' => $completionStatus,
-            'remarks'           => $remarks,
-            'created_at'        => date('Y-m-d H:i:s'),
-        ], $ratings), true);
+            // --- Insert Feedback ---
+            $feedbackId = $this->feedbackModel->insert(array_merge([
+                'ticket_id'         => $ticketId,
+                'user_id'           => $userId,
+                'completion_status' => $completionStatus,
+                'remarks'           => $remarks,
+                'created_at'        => date('Y-m-d H:i:s'),
+            ], $ratings), true);
 
-        // --- Insert Delay Reasons (bridge table, 3NF) ---
-        $delayReasons = $body['delay_reasons'] ?? [];
-        if (!empty($delayReasons) && is_array($delayReasons)) {
-            foreach ($delayReasons as $reasonCode) {
-                $code   = sanitize_string($reasonCode);
-                $reason = $db->query("SELECT id FROM feedback_delay_reasons WHERE reason_code = ?", [$code])->getRowArray();
+            if (!$feedbackId) {
+                $db->transRollback();
+                return $this->errorResponse('Failed to save feedback. Please try again.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            }
 
-                if ($reason) {
-                    $db->query(
-                        "INSERT IGNORE INTO ticket_feedback_delay_items (feedback_id, delay_reason_id) VALUES (?, ?)",
-                        [$feedbackId, $reason['id']]
-                    );
+            // --- Insert Delay Reasons (bridge table, 3NF) ---
+            $delayReasons = $body['delay_reasons'] ?? [];
+            if (!empty($delayReasons) && is_array($delayReasons)) {
+                foreach ($delayReasons as $reasonCode) {
+                    if (!is_string($reasonCode) && !is_numeric($reasonCode)) {
+                        continue;
+                    }
+                    $code   = sanitize_string((string) $reasonCode);
+                    $reason = $db->query("SELECT id FROM feedback_delay_reasons WHERE reason_code = ?", [$code])->getRowArray();
+
+                    if ($reason) {
+                        $db->query(
+                            "INSERT IGNORE INTO ticket_feedback_delay_items (feedback_id, delay_reason_id) VALUES (?, ?)",
+                            [$feedbackId, $reason['id']]
+                        );
+                    }
                 }
             }
-        }
 
-        // --- Archival state determination ---
-        $unitId = (int) $ticket['unit_id'];
-        $materialsCount = $db->query("SELECT COUNT(*) as cnt FROM ticket_materials WHERE ticket_id = ?", [$ticketId])->getRowArray()['cnt'] ?? 0;
-        $materialsLogged = !empty($ticket['materials_logged']) || ($materialsCount > 0);
-        
-        $isArchived  = 0;
-        $status      = 'resolved';
-        $statusLabel = 'Awaiting User Rating';
+            // --- Archival state determination ---
+            $unitId = (int) $ticket['unit_id'];
+            $materialsCount = $db->query("SELECT COUNT(*) as cnt FROM ticket_materials WHERE ticket_id = ?", [$ticketId])->getRowArray()['cnt'] ?? 0;
+            $materialsLogged = !empty($ticket['materials_logged']) || ($materialsCount > 0);
+            
+            $isArchived  = 0;
+            $status      = 'resolved';
+            $statusLabel = 'Awaiting User Rating';
 
-        if ($unitId === 3) {
-            // SSU does not require material logging
-            $isArchived  = 1;
-            $status      = 'closed';
-            $statusLabel = 'Closed';
-        } else {
-            // FGMU & LEAU: automatically close after admin marked job done & inputted materials
-            if ($materialsLogged || $ticket['status'] === 'resolved' || (int) ($ticket['current_step'] ?? 0) >= 6) {
+            if ($unitId === 3) {
+                // SSU does not require material logging
                 $isArchived  = 1;
                 $status      = 'closed';
                 $statusLabel = 'Closed';
             } else {
-                $isArchived  = 0;
-                $status      = 'resolved';
-                $statusLabel = 'Awaiting User Rating';
+                // FGMU & LEAU: automatically close after admin marked job done & inputted materials
+                if ($materialsLogged || $ticket['status'] === 'resolved' || (int) ($ticket['current_step'] ?? 0) >= 6) {
+                    $isArchived  = 1;
+                    $status      = 'closed';
+                    $statusLabel = 'Closed';
+                } else {
+                    $isArchived  = 0;
+                    $status      = 'resolved';
+                    $statusLabel = 'Awaiting User Rating';
+                }
             }
-        }
 
-        $updateTicket = [
-            'is_archived'  => $isArchived,
-            'status'       => $status,
-            'status_label' => $statusLabel,
-            'updated_at'   => date('Y-m-d H:i:s'),
-        ];
-        if ($status === 'closed') {
-            $updateTicket['current_step']        = ($unitId === 3) ? 5 : 7;
-            $updateTicket['verification_status'] = 'verified_closed';
-            $updateTicket['verified_by_user_id'] = $userId;
-            $updateTicket['verified_at']         = date('Y-m-d H:i:s');
+            $updateTicket = [
+                'is_archived'  => $isArchived,
+                'status'       => $status,
+                'status_label' => $statusLabel,
+                'updated_at'   => date('Y-m-d H:i:s'),
+            ];
+            if ($status === 'closed') {
+                $updateTicket['current_step']        = ($unitId === 3) ? 5 : 7;
+                $updateTicket['verification_status'] = 'verified_closed';
+                $updateTicket['verified_by_user_id'] = $userId;
+                $updateTicket['verified_at']         = date('Y-m-d H:i:s');
 
-            // Complete any active assignments and safely release workers
-            $db->table('ticket_assignments')
-               ->where('ticket_id', $ticketId)
-               ->where('completed_at IS NULL')
-               ->update(['completed_at' => date('Y-m-d H:i:s'), 'status' => 'completed']);
+                // Complete any active assignments and safely release workers
+                $db->table('ticket_assignments')
+                   ->where('ticket_id', $ticketId)
+                   ->where('completed_at IS NULL')
+                   ->update(['completed_at' => date('Y-m-d H:i:s'), 'status' => 'completed']);
 
-            $this->releaseWorkersAfterTicketClosure($ticketId, $userId);
-        }
+                $this->releaseWorkersAfterTicketClosure($ticketId, $userId);
+            }
 
-        $this->ticketModel->update($ticketId, $updateTicket);
+            $this->ticketModel->update($ticketId, $updateTicket);
 
-        $db->transComplete();
+            $db->transComplete();
 
-        if ($db->transStatus() === false) {
+            if ($db->transStatus() === false) {
+                return $this->errorResponse('Failed to save feedback. Please try again.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
+            }
+        } catch (\Throwable $e) {
+            $db->transRollback();
+            log_message('error', '[FeedbackController::submit] Failed for ticket ' . $ticketId . ': ' . $e->getMessage());
             return $this->errorResponse('Failed to save feedback. Please try again.', [], ResponseInterface::HTTP_INTERNAL_SERVER_ERROR);
         }
 

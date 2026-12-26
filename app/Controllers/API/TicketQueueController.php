@@ -272,10 +272,11 @@ class TicketQueueController extends BaseController
         $attachmentModel       = new TicketAttachmentModel();
         $ticket['attachments'] = $attachmentModel->getByTicket($ticketId);
 
-        // Strip staff-only operational attachments for non-staff requestors
+        // Strip staff-only operational attachments and internal fields for non-staff requestors
         if (!$this->isStaffRole()) {
             $tmp = [$ticket];
             $this->filterRequesterAttachments($tmp);
+            $this->sanitizeTicketsForRequester($tmp);
             $ticket = $tmp[0];
         }
 

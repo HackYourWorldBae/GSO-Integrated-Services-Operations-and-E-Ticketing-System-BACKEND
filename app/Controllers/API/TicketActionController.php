@@ -2560,6 +2560,21 @@ class TicketActionController extends BaseController
         }
 
         $db = Database::connect();
+
+        // Enforce mandatory post-service rating policy when a non-staff requester closes an FGMU/LEAU ticket
+        if (!in_array($role, ['admin', 'director', 'superadmin'], true) && in_array((int) $ticket['unit_id'], [1, 2], true)) {
+            $hasFeedback = $db->table('ticket_feedbacks')
+                ->where('ticket_id', $ticketId)
+                ->countAllResults() > 0;
+            if (!$hasFeedback) {
+                return $this->errorResponse(
+                    'Evaluation required: please submit your service rating and remarks before closing this ticket.',
+                    ['requires_rating' => true],
+                    ResponseInterface::HTTP_FORBIDDEN
+                );
+            }
+        }
+
         $db->transStart();
 
         $this->ticketModel->update($ticketId, [
@@ -2569,7 +2584,7 @@ class TicketActionController extends BaseController
             'verified_by_user_id' => $userId,
             'verified_at'         => date('Y-m-d H:i:s'),
             'completed_at'        => $ticket['completed_at'] ?? date('Y-m-d H:i:s'),
-            'current_step'        => 6,
+            'current_step'        => ((int) $ticket['unit_id'] === 3) ? 5 : 7,
             'is_archived'         => 1,
             'updated_at'          => date('Y-m-d H:i:s'),
         ]);

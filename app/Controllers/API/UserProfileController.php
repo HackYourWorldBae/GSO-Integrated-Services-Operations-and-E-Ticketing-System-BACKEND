@@ -397,6 +397,15 @@ class UserProfileController extends BaseController
      */
     public function getAvatar(string $userId)
     {
+        $currentUserId = $this->currentUserId();
+        $currentRole   = $this->currentUserRole();
+        $isOwner       = (string) $currentUserId === (string) $userId;
+        $isPrivileged  = in_array($currentRole, ['admin', 'director', 'superadmin'], true);
+
+        if (!$isOwner && !$isPrivileged) {
+            return $this->response->setStatusCode(403)->setBody('Forbidden.');
+        }
+
         $user = $this->userModel->find($userId);
         if (!$user || empty($user['avatar_path'])) {
             return $this->response->setStatusCode(404)->setBody('Avatar not found.');

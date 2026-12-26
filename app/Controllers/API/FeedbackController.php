@@ -184,7 +184,7 @@ class FeedbackController extends BaseController
             'updated_at'   => date('Y-m-d H:i:s'),
         ];
         if ($status === 'closed') {
-            $updateTicket['current_step']        = 6;
+            $updateTicket['current_step']        = ($unitId === 3) ? 5 : 7;
             $updateTicket['verification_status'] = 'verified_closed';
             $updateTicket['verified_by_user_id'] = $userId;
             $updateTicket['verified_at']         = date('Y-m-d H:i:s');

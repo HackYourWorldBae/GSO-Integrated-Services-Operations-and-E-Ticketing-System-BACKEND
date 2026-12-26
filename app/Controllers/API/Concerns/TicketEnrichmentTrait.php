@@ -649,6 +649,69 @@ trait TicketEnrichmentTrait
     }
 
     /**
+     * Strip strictly internal staff/operational fields before returning tickets to non-staff requesters.
+     * Preserves reviewed_by_user and dispatched_by_user (used by FGMU DOCX generation on close),
+     * required_materials, staff_notation, borrowing, feedback, and filtered attachments.
+     *
+     * @param array<int, array<string, mixed>> $tickets
+     */
+    protected function sanitizeTicketsForRequester(array &$tickets): void
+    {
+        $internalRootFields = [
+            'is_vip',
+            'escalation_reason',
+            'escalated_by',
+            'escalated_by_name',
+            'escalated_at',
+            'accomplishment_report_path',
+            'accomplishment_notes',
+            'total_material_cost',
+        ];
+
+        $sensitiveUserFields = [
+            'signature_path',
+            'id_card_image',
+            'id_selfie_image',
+        ];
+
+        $internalAssignmentFields = [
+            'dispatcher_notes',
+            'task_notes',
+        ];
+
+        foreach ($tickets as &$ticket) {
+            foreach ($internalRootFields as $field) {
+                unset($ticket[$field]);
+            }
+            $ticket['materials'] = [];
+
+            if (isset($ticket['assignment']) && is_array($ticket['assignment'])) {
+                foreach ($internalAssignmentFields as $field) {
+                    unset($ticket['assignment'][$field]);
+                }
+            }
+
+            if (isset($ticket['assignments']) && is_array($ticket['assignments'])) {
+                foreach ($ticket['assignments'] as &$assignment) {
+                    if (is_array($assignment)) {
+                        foreach ($internalAssignmentFields as $field) {
+                            unset($assignment[$field]);
+                        }
+                    }
+                }
+                unset($assignment);
+            }
+
+            if (isset($ticket['user']) && is_array($ticket['user'])) {
+                foreach ($sensitiveUserFields as $field) {
+                    unset($ticket['user'][$field]);
+                }
+            }
+        }
+        unset($ticket);
+    }
+
+    /**
      * Safely release workers assigned to a ticket after completion/closure/feedback.
      * Preserves on_leave/inactive/retired statuses, checks other active assignments,
      * and resumes any emergency-preempted paused assignment.

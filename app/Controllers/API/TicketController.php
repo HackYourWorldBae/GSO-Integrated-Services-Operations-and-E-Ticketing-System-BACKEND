@@ -67,6 +67,7 @@ class TicketController extends BaseController
         $tickets    = $this->ticketModel->getActiveByUser($userId, $perPage, $offset);
         $tickets    = $this->enrichTickets($tickets);
         $this->filterRequesterAttachments($tickets);
+        $this->sanitizeTicketsForRequester($tickets);
 
         return $this->successResponse('Active tickets retrieved.', [
             'tickets'     => $tickets,
@@ -98,6 +99,7 @@ class TicketController extends BaseController
         $tickets = $this->ticketModel->getArchivedByUser($userId, $perPage, $offset, $search ?: null, $unitId);
         $tickets = $this->enrichTickets($tickets);
         $this->filterRequesterAttachments($tickets);
+        $this->sanitizeTicketsForRequester($tickets);
 
         return $this->successResponse('Completed tickets retrieved.', [
             'tickets'     => $tickets,
@@ -275,8 +277,7 @@ class TicketController extends BaseController
              WHERE t.user_id = ?
                AND t.unit_id IN (1, 2)
                AND (t.is_archived = 0 OR t.is_archived IS NULL)
-               AND (t.status = 'resolved' OR t.current_step >= 6)
-               AND t.status NOT IN ('closed', 'completed', 'declined', 'cancelled')
+               AND t.status = 'resolved'
                AND LOWER(COALESCE(t.service_type, '')) NOT LIKE '%borrowing%'
                AND LOWER(COALESCE(t.title, '')) NOT LIKE '%borrowing%'
                AND t.id NOT IN (SELECT ticket_id FROM ticket_feedbacks WHERE user_id = ?)
@@ -341,7 +342,27 @@ class TicketController extends BaseController
                 }
             }
 
-            // 3. Validate LEAU Borrowing services (should be allowed for students)
+            // 3. Validate FGMU Borrowing services (students may only borrow tools/equipment)
+            if (!empty($body['fgmuBorrowing']['services'])) {
+                $allowedFgmuBorrowingServices = [
+                    'borrowing of tools/ equipment',
+                    'borrowing of tools/equipment',
+                ];
+
+                foreach ($body['fgmuBorrowing']['services'] as $srv) {
+                    $rawService = trim((string)($srv['service'] ?? ''));
+                    $normalizedService = strtolower(preg_replace('/\s+/', ' ', $rawService));
+                    if (!in_array($normalizedService, $allowedFgmuBorrowingServices, true)) {
+                        return $this->errorResponse(
+                            "Student organization accounts (RSO/SSG) are not authorized to request '{$rawService}' under FGMU borrowing.",
+                            ['unauthorized_unit' => 'FGMU', 'unauthorized_service' => $rawService],
+                            ResponseInterface::HTTP_FORBIDDEN
+                        );
+                    }
+                }
+            }
+
+            // 4. Validate LEAU Borrowing services (should be allowed for students)
             if (!empty($body['leauBorrowing']['services'])) {
                 $allowedBorrowingServices = [
                     'borrowing of tools/ equipment',
@@ -383,6 +404,30 @@ class TicketController extends BaseController
                 $servicesList = array_filter($servicesList);
 
                 if (!empty($servicesList)) {
+                    $collegeBuilding = trim((string) sanitize_string($fgmuDetails['college_building'] ?? ''));
+                    $officeRoom      = trim((string) sanitize_string($fgmuDetails['office_room'] ?? ''));
+                    $jobDescription  = trim((string) sanitize_string($fgmuDetails['job_description'] ?? ''));
+                    $fgmuErrors      = [];
+                    if ($collegeBuilding === '') {
+                        $fgmuErrors['fgmu.college_building'] = ['College / Building is required.'];
+                    }
+                    if ($officeRoom === '') {
+                        $fgmuErrors['fgmu.office_room'] = ['Office / Room is required.'];
+                    }
+                    if (mb_strlen($jobDescription) < 10) {
+                        $fgmuErrors['fgmu.job_description'] = ['Job description must be at least 10 characters.'];
+                    } elseif (mb_strlen($jobDescription) > 5000) {
+                        $fgmuErrors['fgmu.job_description'] = ['Job description must not exceed 5000 characters.'];
+                    }
+                    if (!empty($fgmuErrors)) {
+                        $db->transRollback();
+                        return $this->errorResponse(
+                            'FGMU request details are incomplete or invalid.',
+                            $fgmuErrors,
+                            ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                        );
+                    }
+
                     $serviceString = $this->formatServicesList($servicesList);
                     if (empty($serviceString)) {
                         $serviceString = 'Facilities Maintenance';
@@ -396,13 +441,13 @@ class TicketController extends BaseController
                         'unit_id'     => self::UNIT_MAP['FGMU'],
                         'title'       => sanitize_string($fgmuDetails['ticket_title'] ?? $serviceString),
                         'service_type'=> $serviceString,
-                        'description' => sanitize_string($fgmuDetails['job_description'] ?? 'Facilities maintenance request.'),
+                        'description' => $jobDescription,
                         'status'      => 'pending',
                         'status_label'=> 'Pending Approval',
                         'is_emergency'=> 0,
                         'current_step'=> 2,
-                        'location'    => sanitize_string($fgmuDetails['college_building'] ?? ''),
-                        'office_room' => sanitize_string($fgmuDetails['office_room'] ?? ''),
+                        'location'    => $collegeBuilding,
+                        'office_room' => $officeRoom,
                         'is_archived' => 0,
                         'submitted_at'=> date('Y-m-d H:i:s'),
                         'updated_at'  => date('Y-m-d H:i:s'),
@@ -410,8 +455,8 @@ class TicketController extends BaseController
 
                     $fgmuModel->insert([
                         'ticket_id'       => $ticketId,
-                        'college_building'=> sanitize_string($fgmuDetails['college_building'] ?? ''),
-                        'office_room'     => sanitize_string($fgmuDetails['office_room'] ?? ''),
+                        'college_building'=> $collegeBuilding,
+                        'office_room'     => $officeRoom,
                         'source_of_fund'  => sanitize_string($fgmuDetails['source_of_fund'] ?? ''),
                     ]);
 
@@ -436,6 +481,30 @@ class TicketController extends BaseController
                 $servicesList = array_filter($servicesList);
 
                 if (!empty($servicesList)) {
+                    $collegeBuilding = trim((string) sanitize_string($leauDetails['college_building'] ?? ''));
+                    $officeRoom      = trim((string) sanitize_string($leauDetails['office_room'] ?? ''));
+                    $jobDescription  = trim((string) sanitize_string($leauDetails['job_description'] ?? ''));
+                    $leauErrors      = [];
+                    if ($collegeBuilding === '') {
+                        $leauErrors['leau.college_building'] = ['College / Building is required.'];
+                    }
+                    if ($officeRoom === '') {
+                        $leauErrors['leau.office_room'] = ['Office / Room is required.'];
+                    }
+                    if (mb_strlen($jobDescription) < 10) {
+                        $leauErrors['leau.job_description'] = ['Job description must be at least 10 characters.'];
+                    } elseif (mb_strlen($jobDescription) > 5000) {
+                        $leauErrors['leau.job_description'] = ['Job description must not exceed 5000 characters.'];
+                    }
+                    if (!empty($leauErrors)) {
+                        $db->transRollback();
+                        return $this->errorResponse(
+                            'LEAU request details are incomplete or invalid.',
+                            $leauErrors,
+                            ResponseInterface::HTTP_UNPROCESSABLE_ENTITY
+                        );
+                    }
+
                     $serviceString = $this->formatServicesList($servicesList);
                     if (empty($serviceString)) {
                         $serviceString = 'Landscaping';
@@ -449,13 +518,13 @@ class TicketController extends BaseController
                         'unit_id'     => self::UNIT_MAP['LEAU'],
                         'title'       => sanitize_string($leauDetails['ticket_title'] ?? $serviceString),
                         'service_type'=> $serviceString,
-                        'description' => sanitize_string($leauDetails['job_description'] ?? 'Grounds maintenance request.'),
+                        'description' => $jobDescription,
                         'status'      => 'pending',
                         'status_label'=> 'Pending Approval',
                         'is_emergency'=> 0,
                         'current_step'=> 2,
-                        'location'    => sanitize_string($leauDetails['college_building'] ?? ''),
-                        'office_room' => sanitize_string($leauDetails['office_room'] ?? ''),
+                        'location'    => $collegeBuilding,
+                        'office_room' => $officeRoom,
                         'is_archived' => 0,
                         'submitted_at'=> date('Y-m-d H:i:s'),
                         'updated_at'  => date('Y-m-d H:i:s'),
@@ -463,8 +532,8 @@ class TicketController extends BaseController
 
                     $leauModel->insert([
                         'ticket_id'       => $ticketId,
-                        'college_building'=> sanitize_string($leauDetails['college_building'] ?? ''),
-                        'office_room'     => sanitize_string($leauDetails['office_room'] ?? ''),
+                        'college_building'=> $collegeBuilding,
+                        'office_room'     => $officeRoom,
                         'source_of_fund'  => sanitize_string($leauDetails['source_of_fund'] ?? ''),
                     ]);
 

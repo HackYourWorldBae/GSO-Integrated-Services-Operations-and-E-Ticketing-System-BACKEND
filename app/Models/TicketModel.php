@@ -136,8 +136,11 @@ class TicketModel extends Model
     public function hasUnratedTicketForUser(string $userId): bool
     {
         return $this->where('user_id', $userId)
+                    ->whereIn('unit_id', [1, 2])
                     ->where('(is_archived = 0 OR is_archived IS NULL)')
                     ->whereIn('status', ['resolved'])
+                    ->where("LOWER(COALESCE(service_type, '')) NOT LIKE '%borrowing%'")
+                    ->where("LOWER(COALESCE(title, '')) NOT LIKE '%borrowing%'")
                     ->whereNotIn('id', static function ($sub) use ($userId) {
                         return $sub->select('ticket_id')
                                    ->from('ticket_feedbacks')

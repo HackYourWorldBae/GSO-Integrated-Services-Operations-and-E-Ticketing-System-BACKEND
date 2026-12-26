@@ -256,6 +256,24 @@ class TicketAttachmentController extends BaseController
     }
 
     /**
+     * Identify internal staff operational documents that must not be downloaded by requesters.
+     */
+    private function isInternalStaffDocument(string $fileName): bool
+    {
+        $restrictedKeywords = [
+            'job order', 'job request form', 'joborder', 'work order',
+            'receipt slip', 'material slip', 'materials slip', 'accomplishment',
+        ];
+        $name = strtolower(str_replace(['-', '_'], ' ', $fileName));
+        foreach ($restrictedKeywords as $keyword) {
+            if (strpos($name, $keyword) !== false) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Download or view an attachment securely with AES-256 decryption.
      */
     public function downloadAttachment(int $attachmentId)
@@ -277,6 +295,12 @@ class TicketAttachmentController extends BaseController
             return $this->response->setStatusCode(403)->setBody('Forbidden.');
         }
 
+        // Block non-staff requesters from downloading internal operational documents by ID enumeration
+        $role = $this->currentUserRole();
+        if (!in_array($role, ['admin', 'director', 'superadmin', 'worker'], true) && $this->isInternalStaffDocument((string) ($attachment['file_name'] ?? ''))) {
+            return $this->response->setStatusCode(403)->setBody('Forbidden.');
+        }
+
         $fullPath = WRITEPATH . 'uploads/' . $attachment['file_path'];
 
         if (!is_file($fullPath)) {
@@ -294,10 +318,15 @@ class TicketAttachmentController extends BaseController
             return $this->response
                 ->setHeader('Content-Type', $attachment['file_type'] ?: 'application/octet-stream')
                 ->setHeader('Content-Disposition', 'attachment; filename="' . rawurlencode($attachment['file_name']) . '"')
+                ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+                ->setHeader('X-Content-Type-Options', 'nosniff')
                 ->setBody($decrypted);
         }
 
-        return $this->response->download($fullPath, null)->setFileName($attachment['file_name']);
+        return $this->response->download($fullPath, null)
+            ->setFileName($attachment['file_name'])
+            ->setHeader('Content-Security-Policy', "default-src 'none'; sandbox")
+            ->setHeader('X-Content-Type-Options', 'nosniff');
     }
 
     /**
@@ -403,7 +432,11 @@ class TicketAttachmentController extends BaseController
             return $this->response->setStatusCode(404)->setBody('Accomplishment report not found.');
         }
 
-        if ($this->assertAttachmentTicketAccess($ticket, true) !== null) {
+        $role   = $this->currentUserRole();
+        $userId = (string) ($this->currentUserId() ?? '');
+        $isAllowedStaff = in_array($role, ['admin', 'director', 'superadmin'], true) && $this->assertTicketAccess($ticket) === null;
+        $isAssignedWorker = $role === 'worker' && $this->isWorkerAssignedToTicket((string) $ticket['id'], $userId);
+        if (!$isAllowedStaff && !$isAssignedWorker) {
             return $this->response->setStatusCode(403)->setBody('Forbidden.');
         }
 
